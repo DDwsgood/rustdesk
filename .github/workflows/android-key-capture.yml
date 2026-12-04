@@ -145,6 +145,24 @@ jobs:
           ndk-version: ${{ env.NDK_VERSION }}
           add-to-path: true
 
+      # run-vcpkg's own `git clone -n` + checkout of the pinned commit failed with
+      # "unable to read tree" on the first run, so clone it here and check the commit is there.
+      - name: Clone vcpkg at the pinned commit
+        run: |
+          sudo mkdir -p /opt/artifacts
+          sudo chown "$(id -u)":"$(id -g)" /opt/artifacts
+          for attempt in 1 2 3; do
+            rm -rf /opt/artifacts/vcpkg
+            git clone https://github.com/microsoft/vcpkg.git /opt/artifacts/vcpkg
+            if git -C /opt/artifacts/vcpkg cat-file -e "${VCPKG_COMMIT_ID}^{commit}" 2>/dev/null; then
+              break
+            fi
+            echo "attempt ${attempt}: commit ${VCPKG_COMMIT_ID} missing from the clone, retrying"
+            sleep 10
+          done
+          git -C /opt/artifacts/vcpkg checkout --force "${VCPKG_COMMIT_ID}"
+          git -C /opt/artifacts/vcpkg rev-parse HEAD
+
       - name: Setup vcpkg with Github Actions binary cache
         uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
         with:
