@@ -25,6 +25,7 @@ import android.graphics.Rect
 import android.media.AudioManager
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.AccessibilityServiceInfo.FLAG_INPUT_METHOD_EDITOR
+import android.accessibilityservice.AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
 import android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
 import android.view.inputmethod.EditorInfo
 import androidx.annotation.RequiresApi
@@ -774,6 +775,13 @@ class InputService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
     }
 
+    // Hardware keys arrive here before the input method and apps see them. An
+    // outgoing session hands them to Flutter itself, so system and input method
+    // shortcuts do not take them first.
+    override fun onKeyEvent(event: KeyEventAndroid): Boolean {
+        return MainActivity.dispatchCapturedKeyEvent(event)
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         ctx = this
@@ -784,6 +792,8 @@ class InputService : AccessibilityService() {
         } else {
             info.flags = FLAG_RETRIEVE_INTERACTIVE_WINDOWS
         }
+        // Without this flag the system ignores the canRequestFilterKeyEvents capability.
+        info.flags = info.flags or FLAG_REQUEST_FILTER_KEY_EVENTS
         setServiceInfo(info)
         fakeEditTextForTextStateCalculation = EditText(this)
         // Size here doesn't matter, we won't show this view.

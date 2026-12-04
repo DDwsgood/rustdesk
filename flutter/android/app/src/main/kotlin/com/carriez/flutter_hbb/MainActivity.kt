@@ -40,6 +40,7 @@ import io.flutter.embedding.android.FlutterView
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import kotlin.concurrent.thread
+import kotlin.math.max
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -51,6 +52,18 @@ class MainActivity : FlutterActivity() {
         private var _rdClipboardManager: RdClipboardManager? = null
         val rdClipboardManager: RdClipboardManager?
             get() = _rdClipboardManager;
+        private var _activity: MainActivity? = null
+        @Volatile
+        private var _keyCaptureRequests = 0
+        fun requestKeyCapture(enable: Boolean) {
+            _keyCaptureRequests = max(_keyCaptureRequests + if (enable) 1 else -1, 0)
+        }
+        fun dispatchCapturedKeyEvent(event: KeyEvent): Boolean {
+            val activity = _activity ?: return false
+            if (_keyCaptureRequests == 0 || !activity.hasWindowFocus()) return false
+            activity.dispatchKeyEvent(event)
+            return true
+        }
     }
 
     private val channelTag = "mChannel"
@@ -103,6 +116,7 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         val inputPer = InputService.isOpen
+        _activity = this
         activity.runOnUiThread {
             flutterMethodChannel?.invokeMethod(
                 "on_state_changed",
@@ -269,6 +283,9 @@ class MainActivity : FlutterActivity() {
         mainService?.let {
             unbindService(serviceConnection)
         }
+        if (_activity === this) {
+            _activity = null
+        }
         super.onDestroy()
     }
 
@@ -387,6 +404,10 @@ class MainActivity : FlutterActivity() {
                     }
                     result.success(true)
 
+                }
+                "enable_key_capture" -> {
+                    requestKeyCapture(call.arguments == true)
+                    result.success(true)
                 }
                 "try_sync_clipboard" -> {
                     rdClipboardManager?.syncClipboard(true)
