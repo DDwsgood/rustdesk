@@ -60,9 +60,22 @@ class MainActivity : FlutterActivity() {
         }
         fun dispatchCapturedKeyEvent(event: KeyEvent): Boolean {
             val activity = _activity ?: return false
-            if (_keyCaptureRequests == 0 || !activity.hasWindowFocus()) return false
-            activity.dispatchKeyEvent(event)
-            return true
+            if (_keyCaptureRequests == 0 ||
+                activity.isFinishing ||
+                activity.isDestroyed ||
+                !activity.hasWindowFocus()
+            ) {
+                return false
+            }
+            return try {
+                // AccessibilityService recycles `event` right after onKeyEvent returns,
+                // while Flutter's KeyboardManager retains it across async platform replies.
+                activity.dispatchKeyEvent(KeyEvent(event))
+                true
+            } catch (e: Throwable) {
+                Log.e("mMainActivity", "Failed to dispatch captured key event: ${e.message}", e)
+                false
+            }
         }
     }
 

@@ -82,7 +82,11 @@ class InputService : AccessibilityService() {
 
     private fun notifyInputState() {
         // The Flutter UI may not be running to forward this, e.g. when enabled from system settings.
-        FFI.setInputServiceOpen(isOpen)
+        try {
+            FFI.setInputServiceOpen(isOpen)
+        } catch (e: Throwable) {
+            Log.e(logTag, "Failed to notify native input state: ${e.message}", e)
+        }
         val inputState = isOpen.toString()
         Handler(Looper.getMainLooper()).post {
             MainActivity.flutterMethodChannel?.invokeMethod(
@@ -779,28 +783,49 @@ class InputService : AccessibilityService() {
     // outgoing session hands them to Flutter itself, so system and input method
     // shortcuts do not take them first.
     override fun onKeyEvent(event: KeyEventAndroid): Boolean {
-        return MainActivity.dispatchCapturedKeyEvent(event)
+        return try {
+            MainActivity.dispatchCapturedKeyEvent(event)
+        } catch (e: Throwable) {
+            Log.e(logTag, "Failed to dispatch captured key event: ${e.message}", e)
+            false
+        }
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         ctx = this
         notifyInputState()
-        val info = AccessibilityServiceInfo()
+        val info = serviceInfo ?: AccessibilityServiceInfo()
+        var flags = info.flags or
+            FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+            // Without this flag the system ignores the canRequestFilterKeyEvents capability.
+            FLAG_REQUEST_FILTER_KEY_EVENTS
         if (Build.VERSION.SDK_INT >= 33) {
-            info.flags = FLAG_INPUT_METHOD_EDITOR or FLAG_RETRIEVE_INTERACTIVE_WINDOWS
-        } else {
-            info.flags = FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+            flags = flags or FLAG_INPUT_METHOD_EDITOR
         }
-        // Without this flag the system ignores the canRequestFilterKeyEvents capability.
-        info.flags = info.flags or FLAG_REQUEST_FILTER_KEY_EVENTS
-        setServiceInfo(info)
-        fakeEditTextForTextStateCalculation = EditText(this)
-        // Size here doesn't matter, we won't show this view.
-        fakeEditTextForTextStateCalculation?.layoutParams = LayoutParams(100, 100)
-        fakeEditTextForTextStateCalculation?.onPreDraw()
-        val layout = fakeEditTextForTextStateCalculation?.getLayout()
-        Log.d(logTag, "fakeEditTextForTextStateCalculation layout:$layout")
+        info.flags = flags
+        try {
+            setServiceInfo(info)
+        } catch (e: Throwable) {
+            Log.e(logTag, "Failed to update AccessibilityServiceInfo: ${e.message}", e)
+            if (Build.VERSION.SDK_INT >= 33) {
+                info.flags = flags and FLAG_INPUT_METHOD_EDITOR.inv()
+                runCatching { setServiceInfo(info) }
+            }
+        }
+        if (Build.VERSION.SDK_INT < 33) {
+            try {
+                fakeEditTextForTextStateCalculation = EditText(this)
+                // Size here doesn't matter, we won't show this view.
+                fakeEditTextForTextStateCalculation?.layoutParams = LayoutParams(100, 100)
+                fakeEditTextForTextStateCalculation?.onPreDraw()
+                val layout = fakeEditTextForTextStateCalculation?.getLayout()
+                Log.d(logTag, "fakeEditTextForTextStateCalculation layout:$layout")
+            } catch (e: Throwable) {
+                fakeEditTextForTextStateCalculation = null
+                Log.e(logTag, "Failed to initialize fakeEditText: ${e.message}", e)
+            }
+        }
         Log.d(logTag, "onServiceConnected!")
     }
 
