@@ -2037,19 +2037,19 @@ void inputSensitivityDialog(SessionID sessionId, FFI ffi) {
       if (isSubmitting) return;
       setState(() => isSubmitting = true);
       try {
-        await bind.sessionSetOption(
+        await bind.sessionPeerOption(
             sessionId: sessionId,
             name: kOptionMouseSensitivity,
             value: mouseSpeed.round().toString());
-        await bind.sessionSetOption(
+        await bind.sessionPeerOption(
             sessionId: sessionId,
             name: kOptionMouseSensitivityX,
             value: separateAxes ? mouseSpeedX.round().toString() : '');
-        await bind.sessionSetOption(
+        await bind.sessionPeerOption(
             sessionId: sessionId,
             name: kOptionMouseSensitivityY,
             value: separateAxes ? mouseSpeedY.round().toString() : '');
-        await bind.sessionSetOption(
+        await bind.sessionPeerOption(
             sessionId: sessionId,
             name: kOptionWheelSensitivity,
             value: wheelSpeed.round().toString());
@@ -2238,7 +2238,8 @@ Future<void> accessibilityDiagnosticsDialog(
   if (!isAndroid) return;
   Future<Map<String, dynamic>> fetchDiag() async {
     try {
-      final raw = await gFFI.invokeMethod(AndroidChannel.kGetInputDiagnostics);
+      final raw = await gFFI
+          .invokeMethodWithResult<dynamic>(AndroidChannel.kGetInputDiagnostics);
       if (raw is Map) {
         return raw.map((k, v) => MapEntry(k.toString(), v));
       }

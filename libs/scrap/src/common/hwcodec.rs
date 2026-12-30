@@ -343,6 +343,7 @@ pub struct HwRamDecoder {
     decoder: Decoder,
     pub info: CodecInfo,
     hw_decode_failures: u8,
+    pending_soft_fallback: bool,
 }
 
 impl HwRamDecoder {
@@ -426,6 +427,7 @@ impl HwRamDecoder {
                 decoder,
                 info,
                 hw_decode_failures: 0,
+                pending_soft_fallback: false,
             }),
             Err(_) => {
                 if Self::is_info_hardware(&info) {
@@ -453,6 +455,7 @@ impl HwRamDecoder {
                                 decoder,
                                 info: soft,
                                 hw_decode_failures: 0,
+                                pending_soft_fallback: false,
                             });
                         }
                     }
@@ -464,6 +467,32 @@ impl HwRamDecoder {
         }
     }
     pub fn decode<'a>(&'a mut self, data: &[u8]) -> ResultType<Vec<HwRamDecoderImage<'a>>> {
+        if self.pending_soft_fallback {
+            self.pending_soft_fallback = false;
+            let format = match self.info.format {
+                DataFormat::H264 => CodecFormat::H264,
+                DataFormat::H265 => CodecFormat::H265,
+                _ => CodecFormat::Unknown,
+            };
+            if let Some(soft) = Self::soft_info(format) {
+                let threads = crate::codec::decode_thread_num(16) as _;
+                let soft_ctx = DecodeContext {
+                    name: soft.name.clone(),
+                    device_type: soft.hwdevice.clone(),
+                    thread_count: threads,
+                };
+                if let Ok(decoder) = Decoder::new(soft_ctx) {
+                    log::info!(
+                        "Switched to fallback software ram decoder {} ({} threads)",
+                        soft.name,
+                        threads
+                    );
+                    self.decoder = decoder;
+                    self.info = soft;
+                    self.hw_decode_failures = 0;
+                }
+            }
+        }
         match self.decoder.decode(data) {
             Ok(v) => {
                 self.hw_decode_failures = 0;
@@ -473,39 +502,23 @@ impl HwRamDecoder {
                 if Self::is_info_hardware(&self.info) {
                     self.hw_decode_failures = self.hw_decode_failures.saturating_add(1);
                     if self.hw_decode_failures >= 3 {
-                        let format = match self.info.format {
-                            DataFormat::H264 => CodecFormat::H264,
-                            DataFormat::H265 => CodecFormat::H265,
-                            _ => CodecFormat::Unknown,
-                        };
                         log::warn!(
                             "Hardware ram decoder {} failed {} consecutive frames, falling back to software",
                             self.info.name,
                             self.hw_decode_failures
                         );
                         #[cfg(target_os = "android")]
-                        mark_android_hw_decode_failed(format);
+                        {
+                            let format = match self.info.format {
+                                DataFormat::H264 => CodecFormat::H264,
+                                DataFormat::H265 => CodecFormat::H265,
+                                _ => CodecFormat::Unknown,
+                            };
+                            mark_android_hw_decode_failed(format);
+                        }
                         #[cfg(not(target_os = "android"))]
                         HwCodecConfig::clear(false, false);
-                        if let Some(soft) = Self::soft_info(format) {
-                            let threads = crate::codec::decode_thread_num(16) as _;
-                            let soft_ctx = DecodeContext {
-                                name: soft.name.clone(),
-                                device_type: soft.hwdevice.clone(),
-                                thread_count: threads,
-                            };
-                            if let Ok(decoder) = Decoder::new(soft_ctx) {
-                                self.decoder = decoder;
-                                self.info = soft;
-                                self.hw_decode_failures = 0;
-                                if let Ok(v) = self.decoder.decode(data) {
-                                    return Ok(v
-                                        .iter()
-                                        .map(|f| HwRamDecoderImage { frame: f })
-                                        .collect());
-                                }
-                            }
-                        }
+                        self.pending_soft_fallback = true;
                     }
                 }
                 Err(anyhow!(e))

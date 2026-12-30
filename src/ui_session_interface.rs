@@ -1338,8 +1338,7 @@ impl<T: InvokeUiSession> Session<T> {
                 lc.peer_relay = true;
                 lc.connection_mode = crate::client::connection_policy::ConnectionMode::RelayOnly;
             } else {
-                let config = lc.load_config();
-                lc.config = config;
+                lc.reload_config();
                 lc.refresh_connection_policy(false);
             }
             lc.peer_info = None;

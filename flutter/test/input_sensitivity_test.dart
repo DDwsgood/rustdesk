@@ -6,9 +6,9 @@ void main() {
     final acc = RelativeMouseAccumulator();
     int totalX = 0;
     int totalY = 0;
-    // 30% sensitivity across 10 steps of (1, -1) => total (3, -3)
-    for (var i = 0; i < 10; i++) {
-      final delta = acc.add(1.0 * 0.3, -1.0 * 0.3, maxDelta: 500);
+    // 25% sensitivity across 12 steps of (1, -1) => exact total (3, -3)
+    for (var i = 0; i < 12; i++) {
+      final delta = acc.add(1.0 * 0.25, -1.0 * 0.25, maxDelta: 500);
       if (delta != null) {
         totalX += delta.x;
         totalY += delta.y;

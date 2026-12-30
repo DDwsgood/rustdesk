@@ -3125,6 +3125,10 @@ impl LoginConfigHandler {
         self.is_terminal_admin = is_terminal_admin;
     }
 
+    pub fn reload_config(&mut self) {
+        self.config = self.load_config();
+    }
+
     pub fn refresh_connection_policy(&mut self, force_relay: bool) {
         let peer_force_relay =
             config::option2bool("force-always-relay", &self.get_option("force-always-relay"));
