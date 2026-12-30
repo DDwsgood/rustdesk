@@ -451,6 +451,16 @@ class InputModel {
   double _mobileDeltaRemainderX = 0.0;
   double _mobileDeltaRemainderY = 0.0;
 
+  // Independent mouse & wheel sensitivity (per-peer with global fallback).
+  int _mouseSensitivity = kDefaultMouseSensitivity;
+  int? _mouseSensitivityX;
+  int? _mouseSensitivityY;
+  int _wheelSensitivity = kDefaultWheelSensitivity;
+  double _wheelRemainderX = 0.0;
+  double _wheelRemainderY = 0.0;
+  Offset? _lastScaledLocalMousePos;
+  Offset? _scaledVirtualCanvasPos;
+
   var _lastScale = 1.0;
 
   bool _pointerMovedAfterEnter = false;
@@ -499,6 +509,15 @@ class InputModel {
   double get devicePixelRatio => parent.target!.canvasModel.devicePixelRatio;
   bool get isViewCamera => parent.target!.connType == ConnType.viewCamera;
   int get trackpadSpeed => _trackpadSpeed;
+  int get mouseSensitivity => _mouseSensitivity;
+  int? get mouseSensitivityX => _mouseSensitivityX;
+  int? get mouseSensitivityY => _mouseSensitivityY;
+  int get wheelSensitivity => _wheelSensitivity;
+  double get effectiveMouseSensitivityX =>
+      (_mouseSensitivityX ?? _mouseSensitivity) / 100.0;
+  double get effectiveMouseSensitivityY =>
+      (_mouseSensitivityY ?? _mouseSensitivity) / 100.0;
+  double get effectiveWheelSensitivity => _wheelSensitivity / 100.0;
   bool get useEdgeScroll =>
       parent.target!.canvasModel.scrollStyle == ScrollStyle.scrolledge;
 
@@ -518,6 +537,8 @@ class InputModel {
       modify: (msg) => modify(msg),
       getPointerInsideImage: () => _pointerInsideImage,
       setPointerInsideImage: (inside) => _pointerInsideImage = inside,
+      getSensitivityX: () => effectiveMouseSensitivityX,
+      getSensitivityY: () => effectiveMouseSensitivityY,
     );
     _relativeMouse.onDisabled = () => onRelativeMouseModeDisabled?.call();
 
@@ -628,6 +649,79 @@ class InputModel {
       _trackpadSpeed = kDefaultTrackpadSpeed;
     }
     _trackpadSpeedInner = _trackpadSpeed / 100.0;
+  }
+
+  int _parseBoundedInt(String? raw, int minVal, int maxVal, int fallback) {
+    final parsed = int.tryParse((raw ?? '').trim());
+    if (parsed == null || parsed < minVal || parsed > maxVal) {
+      return fallback;
+    }
+    return parsed;
+  }
+
+  int? _parseOptionalBoundedInt(String? raw, int minVal, int maxVal) {
+    final trimmed = (raw ?? '').trim();
+    if (trimmed.isEmpty) return null;
+    final parsed = int.tryParse(trimmed);
+    if (parsed == null || parsed < minVal || parsed > maxVal) {
+      return null;
+    }
+    return parsed;
+  }
+
+  Future<void> updateInputSensitivity() async {
+    final peerMouse = await bind.sessionGetOption(
+        sessionId: sessionId, arg: kOptionMouseSensitivity);
+    final defMouse = bind.mainGetUserDefaultOption(key: kOptionMouseSensitivity);
+    _mouseSensitivity = _parseBoundedInt(
+      (peerMouse != null && peerMouse.isNotEmpty) ? peerMouse : defMouse,
+      kMinMouseSensitivity,
+      kMaxMouseSensitivity,
+      kDefaultMouseSensitivity,
+    );
+
+    final peerMouseX = await bind.sessionGetOption(
+        sessionId: sessionId, arg: kOptionMouseSensitivityX);
+    final defMouseX =
+        bind.mainGetUserDefaultOption(key: kOptionMouseSensitivityX);
+    _mouseSensitivityX = _parseOptionalBoundedInt(
+      (peerMouseX != null && peerMouseX.isNotEmpty) ? peerMouseX : defMouseX,
+      kMinMouseSensitivity,
+      kMaxMouseSensitivity,
+    );
+
+    final peerMouseY = await bind.sessionGetOption(
+        sessionId: sessionId, arg: kOptionMouseSensitivityY);
+    final defMouseY =
+        bind.mainGetUserDefaultOption(key: kOptionMouseSensitivityY);
+    _mouseSensitivityY = _parseOptionalBoundedInt(
+      (peerMouseY != null && peerMouseY.isNotEmpty) ? peerMouseY : defMouseY,
+      kMinMouseSensitivity,
+      kMaxMouseSensitivity,
+    );
+
+    final peerWheel = await bind.sessionGetOption(
+        sessionId: sessionId, arg: kOptionWheelSensitivity);
+    final defWheel = bind.mainGetUserDefaultOption(key: kOptionWheelSensitivity);
+    _wheelSensitivity = _parseBoundedInt(
+      (peerWheel != null && peerWheel.isNotEmpty) ? peerWheel : defWheel,
+      kMinWheelSensitivity,
+      kMaxWheelSensitivity,
+      kDefaultWheelSensitivity,
+    );
+
+    _lastScaledLocalMousePos = null;
+    _scaledVirtualCanvasPos = null;
+    _wheelRemainderX = 0.0;
+    _wheelRemainderY = 0.0;
+  }
+
+  /// Safely release any locally tracked modifier/captured keys without sending
+  /// unrelated synthetic key-up events to the remote host.
+  void releaseHeldModifiers() {
+    toReleaseKeys.release(handleKeyEvent);
+    toReleaseRawKeys.release(handleRawKeyEvent);
+    resetModifiers();
   }
 
   void handleKeyDownEventModifiers(KeyEvent e) {
@@ -1503,8 +1597,8 @@ class InputModel {
     if (isViewCamera) return;
     // Only send relative mouse events when relative mode is enabled and supported.
     if (!isRelativeMouseModeSupported || !relativeMouseMode.value) return;
-    _mobileDeltaRemainderX += dx;
-    _mobileDeltaRemainderY += dy;
+    _mobileDeltaRemainderX += dx * effectiveMouseSensitivityX;
+    _mobileDeltaRemainderY += dy * effectiveMouseSensitivityY;
     final x = _mobileDeltaRemainderX.truncate();
     final y = _mobileDeltaRemainderY.truncate();
     _mobileDeltaRemainderX -= x;
@@ -1625,7 +1719,7 @@ class InputModel {
     }
     if (isPhysicalMouse.value) {
       if (!_relativeMouse.handleRelativeMouseMove(e.localPosition)) {
-        final canvasPosition = _pointerPositionForRemoteCanvas(e);
+        final canvasPosition = _scaledPointerPositionForRemoteCanvas(e);
         handleMouse(_getMouseEvent(e, _kMouseEventMove), canvasPosition,
             edgeScroll: useEdgeScroll);
       }
@@ -1867,7 +1961,7 @@ class InputModel {
         _relativeMouse
             .sendRelativeMouseButton(_getMouseEvent(e, _kMouseEventDown));
       } else {
-        final canvasPosition = _pointerPositionForRemoteCanvas(e);
+        final canvasPosition = _scaledPointerPositionForRemoteCanvas(e);
         handleMouse(_getMouseEvent(e, _kMouseEventDown), canvasPosition);
       }
     }
@@ -1890,7 +1984,7 @@ class InputModel {
         _relativeMouse
             .sendRelativeMouseButton(_getMouseEvent(e, _kMouseEventUp));
       } else {
-        final canvasPosition = _pointerPositionForRemoteCanvas(e);
+        final canvasPosition = _scaledPointerPositionForRemoteCanvas(e);
         handleMouse(_getMouseEvent(e, _kMouseEventUp), canvasPosition);
       }
     }
@@ -1913,11 +2007,48 @@ class InputModel {
     }
     if (isPhysicalMouse.value) {
       if (!_relativeMouse.handleRelativeMouseMove(e.localPosition)) {
-        final canvasPosition = _pointerPositionForRemoteCanvas(e);
+        final canvasPosition = _scaledPointerPositionForRemoteCanvas(e);
         handleMouse(_getMouseEvent(e, _kMouseEventMove), canvasPosition,
             edgeScroll: useEdgeScroll);
       }
     }
+  }
+
+  /// Apply independent mouse sensitivity for external physical mice on mobile
+  /// using delta scaling with clamped virtual canvas coordinates. When sensitivity
+  /// is at 100%, preserves the original absolute coordinate mapping untouched.
+  Offset _scaledPointerPositionForRemoteCanvas(PointerEvent event) {
+    final basePos = _pointerPositionForRemoteCanvas(event);
+    final sx = effectiveMouseSensitivityX;
+    final sy = effectiveMouseSensitivityY;
+    if (!isMobile || (sx == 1.0 && sy == 1.0)) {
+      _lastScaledLocalMousePos = null;
+      _scaledVirtualCanvasPos = null;
+      return basePos;
+    }
+    final prevLocal = _lastScaledLocalMousePos;
+    _lastScaledLocalMousePos = basePos;
+    if (prevLocal == null || _scaledVirtualCanvasPos == null) {
+      _scaledVirtualCanvasPos = basePos;
+      return basePos;
+    }
+    final delta = basePos - prevLocal;
+    // Large jump (e.g. pointer re-entered from another edge) re-anchors smoothly.
+    if (delta.dx.abs() > 300 || delta.dy.abs() > 300) {
+      _scaledVirtualCanvasPos = basePos;
+      return basePos;
+    }
+    final canvasSize = parent.target?.canvasModel.size ?? Size.zero;
+    var nextX = _scaledVirtualCanvasPos!.dx + delta.dx * sx;
+    var nextY = _scaledVirtualCanvasPos!.dy + delta.dy * sy;
+    if (canvasSize.width > 0) {
+      nextX = nextX.clamp(0.0, canvasSize.width);
+    }
+    if (canvasSize.height > 0) {
+      nextY = nextY.clamp(0.0, canvasSize.height);
+    }
+    _scaledVirtualCanvasPos = Offset(nextX, nextY);
+    return _scaledVirtualCanvasPos!;
   }
 
   /// Convert pointer coordinates into the visible remote canvas space.
@@ -2014,6 +2145,18 @@ class InputModel {
         dy = -accel;
       } else if (dy < 0) {
         dy = accel;
+      }
+      final wheelScale = effectiveWheelSensitivity;
+      if (wheelScale != 1.0) {
+        _wheelRemainderX += dx * wheelScale;
+        _wheelRemainderY += dy * wheelScale;
+        dx = _wheelRemainderX.truncate();
+        dy = _wheelRemainderY.truncate();
+        _wheelRemainderX -= dx;
+        _wheelRemainderY -= dy;
+        if (dx == 0 && dy == 0) {
+          return;
+        }
       }
       bind.sessionSendMouse(
           sessionId: sessionId,

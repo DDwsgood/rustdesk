@@ -3902,22 +3902,60 @@ class CursorModel with ChangeNotifier {
 
 class QualityMonitorData {
   String? speed;
+  String? speedMbps;
   String? fps;
+  String? recvFps;
+  String? decodeFps;
   String? delay;
+  String? baseRtt;
+  String? excessDelay;
   String? targetBitrate;
   String? codecFormat;
   String? chroma;
+  String? decoderName;
+  String? queueLen;
+  String? limitReason;
 }
 
 class QualityMonitorModel with ChangeNotifier {
   WeakReference<FFI> parent;
 
-  QualityMonitorModel(this.parent);
+  QualityMonitorModel(this.parent) {
+    _detailed =
+        bind.mainGetLocalOption(key: kOptionShowPerformanceDetails) == 'Y';
+  }
   var _show = false;
+  var _detailed = false;
   final _data = QualityMonitorData();
 
   bool get show => _show;
+  bool get detailed => _detailed;
   QualityMonitorData get data => _data;
+
+  void toggleDetailed() {
+    _detailed = !_detailed;
+    bind.mainSetLocalOption(
+        key: kOptionShowPerformanceDetails, value: _detailed ? 'Y' : 'N');
+    notifyListeners();
+  }
+
+  String? get connectionPathLabel {
+    final ffiModel = parent.target?.ffiModel;
+    if (ffiModel == null) return null;
+    final direct = ffiModel.direct;
+    final streamType = ffiModel.cachedPeerData.streamType;
+    if (direct == null && streamType.isEmpty) return null;
+    if (direct == false) {
+      if (streamType.isEmpty || streamType == 'Relay') {
+        return translate('Relay');
+      }
+      return '${translate('Relay')} · $streamType';
+    }
+    if (streamType.isEmpty) {
+      return translate('Direct');
+    }
+    return '${translate('Direct')} · $streamType';
+  }
 
   // Only a WebRTC session on the web names its transport here: web has no
   // session tab to show it on (the desktop tab's tooltip already does), and
@@ -3941,34 +3979,53 @@ class QualityMonitorModel with ChangeNotifier {
     }
   }
 
+  String? _extractDisplayMetric(String rawJson) {
+    final map = jsonDecode(rawJson) as Map<String, dynamic>;
+    final pi = parent.target?.ffiModel.pi;
+    if (pi == null) return null;
+    final currentDisplay = pi.currentDisplay;
+    if (currentDisplay != kAllDisplayValue) {
+      final v = map[currentDisplay.toString()];
+      return v?.toString();
+    }
+    if (map.isEmpty) return null;
+    final list = <String>[];
+    for (var i = 0; i < pi.displays.length; i++) {
+      list.add((map[i.toString()] ?? 0).toString());
+    }
+    return list.join(' ');
+  }
+
   updateQualityStatus(Map<String, dynamic> evt) {
     try {
       if (evt.containsKey('speed') && (evt['speed'] as String).isNotEmpty) {
         _data.speed = evt['speed'];
       }
+      if (evt.containsKey('speed_mbps') &&
+          (evt['speed_mbps'] as String).isNotEmpty) {
+        _data.speedMbps = evt['speed_mbps'];
+      }
       if (evt.containsKey('fps') && (evt['fps'] as String).isNotEmpty) {
-        final fps = jsonDecode(evt['fps']) as Map<String, dynamic>;
-        final pi = parent.target?.ffiModel.pi;
-        if (pi != null) {
-          final currentDisplay = pi.currentDisplay;
-          if (currentDisplay != kAllDisplayValue) {
-            final fps2 = fps[currentDisplay.toString()];
-            if (fps2 != null) {
-              _data.fps = fps2.toString();
-            }
-          } else if (fps.isNotEmpty) {
-            final fpsList = [];
-            for (var i = 0; i < pi.displays.length; i++) {
-              fpsList.add((fps[i.toString()] ?? 0).toString());
-            }
-            _data.fps = fpsList.join(' ');
-          }
-        } else {
-          _data.fps = null;
-        }
+        _data.fps = _extractDisplayMetric(evt['fps'] as String);
+      }
+      if (evt.containsKey('recv_fps') &&
+          (evt['recv_fps'] as String).isNotEmpty) {
+        _data.recvFps = _extractDisplayMetric(evt['recv_fps'] as String);
+      }
+      if (evt.containsKey('decode_fps') &&
+          (evt['decode_fps'] as String).isNotEmpty) {
+        _data.decodeFps = _extractDisplayMetric(evt['decode_fps'] as String);
       }
       if (evt.containsKey('delay') && (evt['delay'] as String).isNotEmpty) {
         _data.delay = evt['delay'];
+      }
+      if (evt.containsKey('base_rtt') &&
+          (evt['base_rtt'] as String).isNotEmpty) {
+        _data.baseRtt = evt['base_rtt'];
+      }
+      if (evt.containsKey('excess_delay') &&
+          (evt['excess_delay'] as String).isNotEmpty) {
+        _data.excessDelay = evt['excess_delay'];
       }
       if (evt.containsKey('target_bitrate') &&
           (evt['target_bitrate'] as String).isNotEmpty) {
@@ -3980,6 +4037,18 @@ class QualityMonitorModel with ChangeNotifier {
       }
       if (evt.containsKey('chroma') && (evt['chroma'] as String).isNotEmpty) {
         _data.chroma = evt['chroma'];
+      }
+      if (evt.containsKey('decoder_name') &&
+          (evt['decoder_name'] as String).isNotEmpty) {
+        _data.decoderName = evt['decoder_name'];
+      }
+      if (evt.containsKey('queue_len') &&
+          (evt['queue_len'] as String).isNotEmpty) {
+        _data.queueLen = evt['queue_len'];
+      }
+      if (evt.containsKey('limit_reason')) {
+        final reason = evt['limit_reason'] as String? ?? '';
+        _data.limitReason = reason.isEmpty ? null : reason;
       }
       notifyListeners();
     } catch (e) {
@@ -4209,9 +4278,8 @@ class FFI {
       textureModel.updateCurrentDisplay(display ?? 0);
     }
 
-    if (isDesktop) {
-      inputModel.updateTrackpadSpeed();
-    }
+    inputModel.updateTrackpadSpeed();
+    inputModel.updateInputSensitivity();
 
     // CAUTION: `sessionStart()` and `sessionStartWithDisplays()` are an async functions.
     // Though the stream is returned immediately, the stream may not be ready.

@@ -720,11 +720,25 @@ impl InvokeUiSession for FlutterHandler {
             "update_quality_status",
             &[
                 ("speed", &status.speed.map_or(NULL, |it| it)),
+                ("speed_mbps", &status.speed_mbps.map_or(NULL, |it| it)),
                 (
                     "fps",
                     &serde_json::ser::to_string(&status.fps).unwrap_or(NULL.to_owned()),
                 ),
+                (
+                    "recv_fps",
+                    &serde_json::ser::to_string(&status.recv_fps).unwrap_or(NULL.to_owned()),
+                ),
+                (
+                    "decode_fps",
+                    &serde_json::ser::to_string(&status.decode_fps).unwrap_or(NULL.to_owned()),
+                ),
                 ("delay", &status.delay.map_or(NULL, |it| it.to_string())),
+                ("base_rtt", &status.base_rtt.map_or(NULL, |it| it.to_string())),
+                (
+                    "excess_delay",
+                    &status.excess_delay.map_or(NULL, |it| it.to_string()),
+                ),
                 (
                     "target_bitrate",
                     &status.target_bitrate.map_or(NULL, |it| it.to_string()),
@@ -734,6 +748,12 @@ impl InvokeUiSession for FlutterHandler {
                     &status.codec_format.map_or(NULL, |it| it.to_string()),
                 ),
                 ("chroma", &status.chroma.map_or(NULL, |it| it.to_string())),
+                ("decoder_name", &status.decoder_name.map_or(NULL, |it| it)),
+                (
+                    "queue_len",
+                    &status.queue_len.map_or(NULL, |it| it.to_string()),
+                ),
+                ("limit_reason", &status.limit_reason.map_or(NULL, |it| it)),
             ],
             &[],
         );

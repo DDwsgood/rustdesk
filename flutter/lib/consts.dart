@@ -189,6 +189,16 @@ const String kOptionAllowSyncClipboardBetweenSessions =
     "allow-sync-clipboard-between-sessions";
 const String kOptionEnableWebrtc = "enable-webrtc";
 const String kOptionRelayFallbackDelay = "relay-fallback-delay";
+const String kOptionConnectionMode = "connection-mode";
+const String kOptionPreferLan = "prefer-lan";
+const String kOptionDirectConnectTimeout = "direct-connect-timeout";
+const String kOptionDecoderMode = "decoder-mode";
+const String kOptionMouseSensitivity = "mouse-sensitivity";
+const String kOptionMouseSensitivityX = "mouse-sensitivity-x";
+const String kOptionMouseSensitivityY = "mouse-sensitivity-y";
+const String kOptionWheelSensitivity = "wheel-sensitivity";
+const String kOptionWifiLowLatency = "wifi-low-latency";
+const String kOptionShowPerformanceDetails = "show-performance-details";
 const String kOptionEnableTrustedDevices = "enable-trusted-devices";
 const String kOptionTrustedDeviceExpiration = "trusted-device-expiration-days";
 const String kOptionShowVirtualMouse = "show-virtual-mouse";
@@ -315,6 +325,14 @@ const String kKeyTrackpadSpeed = 'trackpad-speed';
 const int kMinTrackpadSpeed = 10;
 const int kDefaultTrackpadSpeed = 100;
 const int kMaxTrackpadSpeed = 1000;
+
+// independent mouse & wheel sensitivity
+const int kMinMouseSensitivity = 10;
+const int kDefaultMouseSensitivity = 100;
+const int kMaxMouseSensitivity = 400;
+const int kMinWheelSensitivity = 10;
+const int kDefaultWheelSensitivity = 100;
+const int kMaxWheelSensitivity = 400;
 
 // relative mouse mode
 /// Throttle duration (in milliseconds) for updating pointer lock center during
@@ -493,6 +511,8 @@ class AndroidChannel {
   static final kPickImportDirectory = "pick_import_directory";
   static final kImportDirectory = "import_directory";
   static final kExportFiles = "export_files";
+  static final kGetInputDiagnostics = "get_input_diagnostics";
+  static final kSetWifiLowLatency = "set_wifi_low_latency";
 }
 
 /// flutter/packages/flutter/lib/src/services/keyboard_key.dart -> _keyLabels

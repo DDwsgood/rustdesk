@@ -8,7 +8,11 @@ package com.carriez.flutter_hbb
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.provider.Settings
+import android.view.accessibility.AccessibilityManager
 import android.graphics.Path
 import android.os.Build
 import android.os.Bundle
@@ -76,8 +80,64 @@ class InputService : AccessibilityService() {
 
     companion object {
         var ctx: InputService? = null
+        @Volatile
+        private var wasEverConnected = false
+        @Volatile
+        private var lastConnectedAtMs = 0L
+        @Volatile
+        private var lastDisconnectedAtMs = 0L
+
         val isOpen: Boolean
             get() = ctx != null
+
+        fun getDiagnostics(context: Context): Map<String, Any> {
+            val component = ComponentName(context, InputService::class.java)
+            val fullName = component.flattenToString()
+            val shortName = component.flattenToShortString()
+            val enabledRaw = try {
+                Settings.Secure.getString(
+                    context.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                ).orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            val enabledInSettings = enabledRaw
+                .split(':')
+                .any { entry -> entry.equals(fullName, ignoreCase = true) || entry.equals(shortName, ignoreCase = true) }
+
+            val enabledInManager = try {
+                val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+                am?.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+                    ?.any { info ->
+                        val id = info.id.orEmpty()
+                        id.equals(fullName, ignoreCase = true) || id.equals(shortName, ignoreCase = true)
+                    } ?: false
+            } catch (_: Throwable) {
+                false
+            }
+
+            val instance = ctx
+            val bound = instance != null
+            val canFilterKeys = bound &&
+                (((instance?.serviceInfo?.flags ?: 0) and FLAG_REQUEST_FILTER_KEY_EVENTS) != 0)
+            val status = when {
+                bound && canFilterKeys -> "connected"
+                bound -> "degraded"
+                enabledInSettings || enabledInManager -> "fault_suspected"
+                wasEverConnected -> "disconnected"
+                else -> "disabled"
+            }
+            return mapOf(
+                "status" to status,
+                "enabledInSettings" to enabledInSettings,
+                "enabledInManager" to enabledInManager,
+                "bound" to bound,
+                "canFilterKeys" to canFilterKeys,
+                "lastConnectedAtMs" to lastConnectedAtMs,
+                "lastDisconnectedAtMs" to lastDisconnectedAtMs,
+            )
+        }
     }
 
     private fun notifyInputState() {
@@ -794,6 +854,8 @@ class InputService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         ctx = this
+        wasEverConnected = true
+        lastConnectedAtMs = System.currentTimeMillis()
         notifyInputState()
         val info = serviceInfo ?: AccessibilityServiceInfo()
         var flags = info.flags or
@@ -831,6 +893,8 @@ class InputService : AccessibilityService() {
 
     override fun onDestroy() {
         ctx = null
+        lastDisconnectedAtMs = System.currentTimeMillis()
+        MainActivity.notifyReleaseCapturedKeys()
         // Keep this fallback even though onUnbind usually notifies first.
         notifyInputState()
         super.onDestroy()
@@ -838,6 +902,8 @@ class InputService : AccessibilityService() {
 
     override fun onUnbind(intent: Intent?): Boolean {
         ctx = null
+        lastDisconnectedAtMs = System.currentTimeMillis()
+        MainActivity.notifyReleaseCapturedKeys()
         notifyInputState()
         return super.onUnbind(intent)
     }

@@ -27,6 +27,8 @@ class RelativeMouseModel {
 
   final bool Function() getPointerInsideImage;
   final void Function(bool inside) setPointerInsideImage;
+  final double Function()? getSensitivityX;
+  final double Function()? getSensitivityY;
 
   RelativeMouseModel({
     required this.sessionId,
@@ -38,6 +40,8 @@ class RelativeMouseModel {
     required this.modify,
     required this.getPointerInsideImage,
     required this.setPointerInsideImage,
+    this.getSensitivityX,
+    this.getSensitivityY,
   });
 
   final RelativeMouseAccumulator _accumulator = RelativeMouseAccumulator();
@@ -572,9 +576,10 @@ class RelativeMouseModel {
   }
 
   void sendRelativeMouseMove(double dx, double dy) {
-    if (!isDesktop) return;
-
-    final delta = _accumulator.add(dx, dy, maxDelta: kMaxRelativeMouseDelta);
+    final sx = getSensitivityX?.call() ?? 1.0;
+    final sy = getSensitivityY?.call() ?? 1.0;
+    final delta =
+        _accumulator.add(dx * sx, dy * sy, maxDelta: kMaxRelativeMouseDelta);
     if (delta == null) return;
 
     // Buffer the delta for throttled sending.
@@ -588,7 +593,6 @@ class RelativeMouseModel {
   }
 
   Future<void> _flushPendingDelta() async {
-    if (!isDesktop) return;
     if (_pendingDeltaX == 0 && _pendingDeltaY == 0) return;
 
     final x = _pendingDeltaX;
@@ -603,9 +607,10 @@ class RelativeMouseModel {
     });
     if (!ok) return;
 
-    // Only recenter when mouse is near the edge of the image widget.
-    // This allows smooth mouse movement without constant recentering.
-    _recenterIfNearEdge();
+    // Only recenter on desktop where pointer warp is supported.
+    if (isDesktop) {
+      _recenterIfNearEdge();
+    }
   }
 
   // Edge threshold parameters for recenter detection.

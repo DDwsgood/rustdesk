@@ -1326,17 +1326,27 @@ impl<T: InvokeUiSession> Session<T> {
 
         let cloned = self.clone();
 
-        // override only if true
-        if true == force_relay {
+        // override only if true, otherwise refresh from current policy so Retry Direct clears transient relay state
+        {
             let mut lc = self.lc.write().unwrap();
-            lc.force_relay = true;
-            // An explicit retry-via-relay is a decision about this peer, not transport
-            // necessity: Relay-only ICE for this round like any force-always-relay session,
-            // and it is the one kind of relay that belongs in the peer's saved config.
-            lc.policy_relay = true;
-            lc.peer_relay = true;
+            if force_relay {
+                lc.force_relay = true;
+                // An explicit retry-via-relay is a decision about this peer, not transport
+                // necessity: Relay-only ICE for this round like any force-always-relay session,
+                // and it is the one kind of relay that belongs in the peer's saved config.
+                lc.policy_relay = true;
+                lc.peer_relay = true;
+                lc.connection_mode = crate::client::connection_policy::ConnectionMode::RelayOnly;
+            } else {
+                let config = lc.load_config();
+                lc.config = config;
+                lc.refresh_connection_policy(false);
+            }
+            lc.peer_info = None;
+            lc.min_rtt_ms = None;
+            lc.last_delay_ms = None;
+            lc.decoder_name.clear();
         }
-        self.lc.write().unwrap().peer_info = None;
         self.reconnect_count.fetch_add(1, Ordering::SeqCst);
         let mut lock = self.thread.lock().unwrap();
         // No need to join the previous thread, because it will exit automatically.
@@ -1928,8 +1938,21 @@ impl<T: InvokeUiSession> Interface for Session<T> {
 
     async fn handle_test_delay(&self, t: TestDelay, peer: &mut Stream) {
         if !t.from_client {
+            let delay = t.last_delay as i32;
+            let (base_rtt, excess_delay) = {
+                let mut lc = self.lc.write().unwrap();
+                if delay > 0 {
+                    lc.last_delay_ms = Some(delay);
+                    lc.min_rtt_ms = Some(lc.min_rtt_ms.map_or(delay, |m| m.min(delay)));
+                }
+                let base = lc.min_rtt_ms;
+                let excess = base.map(|b| (delay - b).max(0));
+                (base, excess)
+            };
             self.update_quality_status(QualityStatus {
-                delay: Some(t.last_delay as _),
+                delay: Some(delay),
+                base_rtt,
+                excess_delay,
                 target_bitrate: Some(t.target_bitrate as _),
                 ..Default::default()
             });

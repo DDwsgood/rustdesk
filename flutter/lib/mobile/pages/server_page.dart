@@ -653,6 +653,15 @@ class _PermissionCheckerState extends State<PermissionChecker> {
             serverModel.inputOk,
             serverModel.toggleInput,
           ),
+          if (isAndroid)
+            ListTile(
+              dense: true,
+              contentPadding:
+                  const EdgeInsetsDirectional.only(start: _folderOptionIndent),
+              title: Text(translate('Accessibility diagnostics')),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => accessibilityDiagnosticsDialog(gFFI.dialogManager),
+            ),
           PermissionRow(
             translate("Transfer file"),
             serverModel.fileOk,
@@ -961,6 +970,11 @@ void androidChannelInit() {
             var value = arguments["value"] as String == "true";
             debugPrint("from jvm:on_state_changed,$name:$value");
             gFFI.serverModel.changeStatue(name, value);
+            break;
+          }
+        case "on_release_captured_keys":
+          {
+            gFFI.inputModel.releaseHeldModifiers();
             break;
           }
         case "on_android_permission_result":

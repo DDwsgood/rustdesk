@@ -792,6 +792,27 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
       ));
     }
   }
+  // independent mouse & input sensitivity
+  if (isDefaultConn && perms['keyboard'] != false) {
+    v.add(TTextMenu(
+      child: Text(translate('Mouse sensitivity')),
+      onPressed: () => inputSensitivityDialog(sessionId, ffi),
+    ));
+  }
+  // retry direct connection when currently relayed
+  if (isDefaultConn && ffiModel.direct == false) {
+    v.add(TTextMenu(
+      child: Text(translate('Retry direct connection')),
+      onPressed: () => retryDirectConnectionDialog(sessionId, ffi),
+    ));
+  }
+  // Android accessibility key capture diagnostics
+  if (isAndroid && isDefaultConn) {
+    v.add(TTextMenu(
+      child: Text(translate('Accessibility diagnostics')),
+      onPressed: () => accessibilityDiagnosticsDialog(ffi.dialogManager),
+    ));
+  }
   // fingerprint
   if (!(isDesktop || isWebDesktop)) {
     v.add(TTextMenu(

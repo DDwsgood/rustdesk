@@ -45,6 +45,18 @@ lazy_static::lazy_static! {
     static ref USABLE_ENCODING: Arc<Mutex<Option<SupportedEncoding>>> = Arc::new(Mutex::new(None));
 }
 
+static ENCODER_TARGET_FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(30);
+
+pub fn set_encoder_target_fps(fps: u32) {
+    ENCODER_TARGET_FPS.store(fps.clamp(30, 120), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn encoder_target_fps() -> i32 {
+    ENCODER_TARGET_FPS
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .clamp(30, 120) as i32
+}
+
 pub const ENCODE_NEED_SWITCH: &'static str = "ENCODE_NEED_SWITCH";
 
 #[derive(Debug, Clone)]
@@ -627,6 +639,43 @@ impl Decoder {
         self.valid
     }
 
+    pub fn backend_name(&self) -> String {
+        #[cfg(feature = "vram")]
+        if self.h264_vram.is_some() {
+            return "H264 (VRAM HW)".to_owned();
+        }
+        #[cfg(feature = "vram")]
+        if self.h265_vram.is_some() {
+            return "H265 (VRAM HW)".to_owned();
+        }
+        #[cfg(feature = "hwcodec")]
+        if let Some(d) = &self.h264_ram {
+            return d.backend_label();
+        }
+        #[cfg(feature = "hwcodec")]
+        if let Some(d) = &self.h265_ram {
+            return d.backend_label();
+        }
+        #[cfg(feature = "mediacodec")]
+        if self.h264_media_codec.is_some() {
+            return "H264 (MediaCodec HW)".to_owned();
+        }
+        #[cfg(feature = "mediacodec")]
+        if self.h265_media_codec.is_some() {
+            return "H265 (MediaCodec HW)".to_owned();
+        }
+        if self.vp8.is_some() {
+            return "VP8 (SW)".to_owned();
+        }
+        if self.vp9.is_some() {
+            return "VP9 (SW)".to_owned();
+        }
+        if self.av1.is_some() {
+            return "AV1 (SW)".to_owned();
+        }
+        format!("{:?}", self.format)
+    }
+
     // rgb [in/out] fmt and stride must be set in ImageRgb
     pub fn handle_video_frame(
         &mut self,
@@ -1028,6 +1077,44 @@ pub fn codec_thread_num(limit: usize) -> usize {
         *THREAD_LOG_TIME.lock().unwrap() = Some(Instant::now());
     }
     res
+}
+
+/// Thread count for video decoding.
+/// On Android, sysinfo `available_memory()` can report 1-2 GiB on 12-16 GB tablets due to page
+/// cache/ZRAM, which previously clamped `codec_thread_num` to a single thread for 2K HEVC decode.
+pub fn decode_thread_num(limit: usize) -> usize {
+    #[cfg(target_os = "android")]
+    {
+        let max = num_cpus::get().max(1);
+        let mut s = System::new();
+        s.refresh_memory();
+        let avail_mb = s.available_memory() / 1024 / 1024;
+        let target = if avail_mb < 512 {
+            1
+        } else if max >= 8 {
+            4
+        } else if max >= 4 {
+            2
+        } else {
+            1
+        };
+        let res = target.min(limit.max(1));
+        let should_log = match THREAD_LOG_TIME.lock().unwrap().clone() {
+            Some(instant) => instant.elapsed().as_secs() > 1,
+            None => true,
+        };
+        if should_log {
+            log::info!(
+                "android decode thread: {res} (cpu num: {max}, available memory: {avail_mb}MiB)"
+            );
+            *THREAD_LOG_TIME.lock().unwrap() = Some(Instant::now());
+        }
+        res
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        codec_thread_num(limit)
+    }
 }
 
 fn disable_av1() -> bool {

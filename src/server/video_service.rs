@@ -640,6 +640,8 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     let mut spf = video_qos.spf();
     let mut quality = video_qos.ratio();
+    let encoder_fps_tier = quantize_encoder_fps(video_qos.target_fps_cap());
+    scrap::codec::set_encoder_target_fps(encoder_fps_tier);
     let record_incoming = config::option2bool(
         "allow-auto-record-incoming",
         &Config::get_option("allow-auto-record-incoming"),
@@ -732,6 +734,11 @@ fn run(vs: VideoService) -> ResultType<()> {
         capture_height,
     );
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
+    let mut next_frame_deadline: Option<Instant> = None;
+    let mut perf_log_instant = Instant::now();
+    let mut perf_frames = 0u32;
+    let mut perf_encode_us = 0u64;
+    let mut perf_wait_us = 0u64;
 
     while sp.ok() {
         #[cfg(windows)]
@@ -745,6 +752,17 @@ fn run(vs: VideoService) -> ResultType<()> {
             &mut second_instant,
             &sp.name(),
         )?;
+        if encoder.is_hardware() {
+            let desired_tier = quantize_encoder_fps(VIDEO_QOS.lock().unwrap().target_fps_cap());
+            if desired_tier != encoder_fps_tier {
+                log::info!(
+                    "switch due to hardware encoder target fps tier changed: {} -> {}",
+                    encoder_fps_tier,
+                    desired_tier
+                );
+                bail!("SWITCH");
+            }
+        }
         // On macOS, a refresh here would destroy a hardware encoder that has been fed a frame but
         // not yet produced its first packet, restarting the warm-up forever. Defer until it has;
         // one that never does is still switched away from by max_fail_times in handle_one_frame.
@@ -856,6 +874,7 @@ fn run(vs: VideoService) -> ResultType<()> {
 
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
                     static_refresh.on_frame(&frame);
+                    let encode_begin = Instant::now();
                     let result = handle_one_frame(
                         display_idx,
                         &sp,
@@ -869,6 +888,9 @@ fn run(vs: VideoService) -> ResultType<()> {
                         capture_width,
                         capture_height,
                     )?;
+                    perf_encode_us = perf_encode_us
+                        .saturating_add(encode_begin.elapsed().as_micros() as u64);
+                    perf_frames = perf_frames.saturating_add(1);
                     static_refresh.on_frame_encoded(&result);
                     frame_controller.set_send(now, result.send_conn_ids);
                     send_counter += 1;
@@ -1008,16 +1030,65 @@ fn run(vs: VideoService) -> ResultType<()> {
             }
         }
         DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
+        perf_wait_us = perf_wait_us.saturating_add(wait_begin.elapsed().as_micros() as u64);
+        if perf_log_instant.elapsed() >= Duration::from_secs(10) {
+            if perf_frames > 0 {
+                let secs = perf_log_instant.elapsed().as_secs_f32().max(0.001);
+                let actual_fps = perf_frames as f32 / secs;
+                let avg_encode_ms = (perf_encode_us as f32 / perf_frames as f32) / 1000.0;
+                let avg_wait_ms = (perf_wait_us as f32 / perf_frames as f32) / 1000.0;
+                let target_fps = (1.0 / spf.as_secs_f32().max(0.001)).round() as u32;
+                log::debug!(
+                    "video_perf display={} actual_fps={:.1} target_fps={} tier={} avg_encode_ms={:.2} avg_wait_ms={:.2} bitrate_kbps={}",
+                    display_idx,
+                    actual_fps,
+                    target_fps,
+                    encoder_fps_tier,
+                    avg_encode_ms,
+                    avg_wait_ms,
+                    encoder.bitrate()
+                );
+            }
+            perf_log_instant = Instant::now();
+            perf_frames = 0;
+            perf_encode_us = 0;
+            perf_wait_us = 0;
+        }
 
-        let elapsed = now.elapsed();
-        // may need to enable frame(timeout)
-        log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
-        if elapsed < spf {
-            std::thread::sleep(spf - elapsed);
+        let after_work = time::Instant::now();
+        let deadline = match next_frame_deadline {
+            Some(prev) => {
+                let candidate = prev + spf;
+                if candidate + spf < after_work {
+                    // Re-anchor when behind by >1 frame to avoid burst catch-up.
+                    now + spf
+                } else {
+                    candidate
+                }
+            }
+            None => now + spf,
+        };
+        next_frame_deadline = Some(deadline);
+        log::trace!("{:?} {:?}", after_work, now.elapsed());
+        let sleep_for = deadline.saturating_duration_since(after_work);
+        if !sleep_for.is_zero() {
+            std::thread::sleep(sleep_for);
         }
     }
 
     Ok(())
+}
+
+fn quantize_encoder_fps(fps: u32) -> u32 {
+    if fps <= 30 {
+        30
+    } else if fps <= 60 {
+        60
+    } else if fps <= 90 {
+        90
+    } else {
+        120
+    }
 }
 
 #[cfg(windows)]

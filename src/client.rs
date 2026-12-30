@@ -102,6 +102,7 @@ mod audio_playback_recovery;
 #[cfg(all(test, not(target_os = "linux")))]
 #[path = "client/tests/audio_state_tests.rs"]
 mod audio_state_tests;
+pub mod connection_policy;
 pub mod file_trait;
 pub mod helper;
 pub mod io_loop;
@@ -404,10 +405,11 @@ impl Client {
                 if x.2 {
                     let direct_failures = interface.get_lch().read().unwrap().direct_failures;
                     let direct = x.0 .1;
-                    if !interface.is_force_relay() && (direct_failures == 0) != direct {
-                        let n = if direct { 0 } else { 1 };
-                        log::info!("direct_failures updated to {}", n);
-                        interface.get_lch().write().unwrap().set_direct_failure(n);
+                    // Clear any legacy failure penalty once direct succeeds, and do not persist
+                    // a single transient failure across future independent sessions.
+                    if direct && direct_failures != 0 {
+                        log::info!("direct_failures reset to 0");
+                        interface.get_lch().write().unwrap().set_direct_failure(0);
                     }
                 }
                 Ok((x.0, x.1))
@@ -1122,30 +1124,30 @@ impl Client {
                         // An offerer not adopted into the relay race (empty answer) is closed by
                         // the guard's drop here.
                         drop(webrtc_offerer.take());
-                        // Keep relay_server for a WebRTC secure-failure fallback: request_relay
-                        // coordinates a FRESH uuid via the rendezvous server, so it works even if
-                        // the raced create_relay already consumed the original uuid pairing.
+                        let direct_only = interface.is_direct_only();
                         let relay_server_rr = rr.relay_server.clone();
-                        let fut = Self::create_relay(
-                            &peer,
-                            rr.uuid,
-                            rr.relay_server,
-                            &key,
-                            conn_type,
-                            my_addr.is_ipv4(),
-                        );
-                        connect_futures.push(
-                            async move {
-                                let conn = fut.await?;
-                                Ok((
-                                    conn,
-                                    None,
-                                    if use_ws() { "WebSocket" } else { "Relay" },
-                                    false,
-                                ))
-                            }
-                            .boxed(),
-                        );
+                        if !direct_only {
+                            let fut = Self::create_relay(
+                                &peer,
+                                rr.uuid,
+                                rr.relay_server,
+                                &key,
+                                conn_type,
+                                my_addr.is_ipv4(),
+                            );
+                            connect_futures.push(
+                                async move {
+                                    let conn = fut.await?;
+                                    Ok((
+                                        conn,
+                                        None,
+                                        if use_ws() { "WebSocket" } else { "Relay" },
+                                        false,
+                                    ))
+                                }
+                                .boxed(),
+                            );
+                        }
                         // Keep the adopted offerer in a guard that stays armed across the race AND
                         // secure_connection, so cancellation of this future by the outer race (or a
                         // secure-handshake failure) closes the pc instead of leaking it. It is
@@ -1162,10 +1164,16 @@ impl Client {
                                 // cancels a genuine direct attempt still in flight — the same
                                 // inversion the preference window exists to prevent, one level up.
                                 let relayed = raced.is_relayed().await.unwrap_or(true);
+                                if direct_only && relayed {
+                                    bail!("Direct connection only mode is enabled; relay is disabled");
+                                }
                                 Ok((Stream::WebRTC(raced), None, "WebRTC", !relayed))
                             }
                             .boxed();
-                            if interface.is_policy_relay() {
+                            if direct_only || connect_futures.is_empty() {
+                                connect_futures.push(webrtc_fut);
+                                select_ok(connect_futures).await.map(|r| r.0)
+                            } else if interface.is_policy_relay() {
                                 // Relay-only WebRTC can use only TURN, so it has no P2P advantage
                                 // over the RustDesk relay. Take the first successful relay instead
                                 // of delaying an already-ready result for the preference window.
@@ -1185,6 +1193,10 @@ impl Client {
                                 )
                                 .await
                             }
+                        } else if connect_futures.is_empty() {
+                            Err(anyhow!(
+                                "Direct connection only mode is enabled; relay is disabled"
+                            ))
                         } else {
                             // Run all connection attempts concurrently, take the first success.
                             select_ok(connect_futures).await.map(|r| r.0)
@@ -1206,7 +1218,7 @@ impl Client {
                         .await
                         {
                             Ok(pk) => pk,
-                            Err(e) if typ == "WebRTC" => {
+                            Err(e) if typ == "WebRTC" && !direct_only => {
                                 // WebRTC won the race but identity/DTLS binding failed. Fall back
                                 // to a freshly-coordinated relay (request_relay negotiates a new
                                 // uuid, immune to the raced create_relay having consumed the
@@ -1428,7 +1440,8 @@ impl Client {
         // awaits below, the relay override, or a secure_connection failure — closes its pc via the
         // guard's drop. Disarmed only once WebRTC is the confirmed winning, secured transport.
         let mut webrtc_guard = webrtc_offerer.map(OffererGuard::new);
-        let direct_failures = interface.get_lch().read().unwrap().direct_failures;
+        let direct_only = interface.is_direct_only();
+        let connection_mode = interface.connection_mode();
         let mut connect_timeout = 0;
         const MIN: u64 = 1000;
         if is_local || peer_nat_type == NatType::SYMMETRIC {
@@ -1444,24 +1457,95 @@ impl Client {
                     }
                     if my_nat_type == NatType::ASYMMETRIC as i32 {
                         connect_timeout = CONNECT_TIMEOUT;
-                        if direct_failures > 0 {
-                            connect_timeout = punch_time_used * 6;
-                        }
                     } else if my_nat_type == NatType::SYMMETRIC as i32 {
                         connect_timeout = MIN;
                     }
                 }
                 if connect_timeout == 0 {
-                    let n = if direct_failures > 0 { 3 } else { 6 };
-                    connect_timeout = punch_time_used * (n as u64);
+                    connect_timeout = punch_time_used * 6;
                 }
             }
             if connect_timeout < MIN {
                 connect_timeout = MIN;
             }
         }
-        log::info!("peer address: {}, timeout: {}", peer, connect_timeout);
+        connect_timeout = connection_policy::effective_direct_timeout_ms(
+            connect_timeout,
+            connection_mode,
+            interface.direct_connect_timeout_secs(),
+        );
+        log::info!(
+            "peer address: {}, timeout: {}, mode: {:?}",
+            peer,
+            connect_timeout,
+            connection_mode
+        );
         let start = std::time::Instant::now();
+
+        // Try authenticated LAN-first candidates when enabled and peer identity is verified by hbbs.
+        let mut tried_lan_candidates = false;
+        if interface.is_prefer_lan()
+            && !interface.is_force_relay()
+            && !is_local
+            && !signed_id_pk.is_empty()
+        {
+            let lan_candidates = connection_policy::collect_peer_lan_candidates(
+                &interface.cached_lan_addrs(),
+                peer_id,
+                crate::rendezvous_mediator::get_secure_lan_port(),
+            );
+            if !lan_candidates.is_empty() {
+                tried_lan_candidates = true;
+                let lan_timeout = connect_timeout.min(1000);
+                let lan_futs: Vec<_> = lan_candidates
+                    .into_iter()
+                    .map(|lan_addr| {
+                        let peer_id = peer_id.to_owned();
+                        let signed_id_pk = signed_id_pk.clone();
+                        let key = key.to_owned();
+                        async move {
+                            let mut lan_conn =
+                                connect_tcp_local(lan_addr, None, lan_timeout).await?;
+                            let pk = Self::secure_connection(
+                                &peer_id,
+                                signed_id_pk,
+                                &key,
+                                &mut lan_conn,
+                            )
+                            .await?;
+                            if !lan_conn.is_secured() {
+                                bail!("LAN peer failed identity verification");
+                            }
+                            ResultType::Ok((lan_conn, pk, lan_addr))
+                        }
+                        .boxed()
+                    })
+                    .collect();
+                if let Ok(((lan_conn, pk, lan_addr), _)) = select_ok(lan_futs).await {
+                    if let Some(stop) = webrtc_bridge_stop {
+                        let _ = stop.send(());
+                    }
+                    drop(webrtc_guard.take());
+                    let path_label = connection_policy::classify_connection_path(
+                        Some(lan_addr),
+                        true,
+                        true,
+                        "TCP",
+                    );
+                    log::info!(
+                        "{:?} used to establish authenticated {} connection to {}",
+                        start.elapsed(),
+                        path_label,
+                        lan_addr
+                    );
+                    return Ok((lan_conn, true, pk, None, path_label));
+                }
+                log::debug!(
+                    "Authenticated LAN candidates did not connect within {:?}, continuing direct punch",
+                    start.elapsed()
+                );
+            }
+        }
 
         // Each attempt carries whether its path is direct (4th field). TCP/UDP/IPv6 punch are
         // always direct; WebRTC is direct only when ICE nominated a non-TURN pair.
@@ -1545,11 +1629,24 @@ impl Client {
         // webrtc_guard stays armed across the relay override and secure_connection below; it is
         // disarmed only at the successful return when WebRTC is the kept transport.
 
+        if direct_only && conn.is_ok() && !direct {
+            conn = Err(anyhow!(
+                "Direct connection only mode is enabled; relay is disabled"
+            ));
+        }
+
         // Keep a WebRTC win instead of replacing it with the RustDesk relay: under relay-by-
         // policy the pc was built with Relay-only ICE (TURN configured), which already honors
         // the relay requirement, and under ws-forced relay a direct full-ICE connection is the
         // preferred outcome, not a violation.
         if (interface.is_force_relay() && typ != "WebRTC") || conn.is_err() {
+            if direct_only {
+                interface.update_direct(Some(false));
+                if tried_lan_candidates {
+                    bail!("Direct connection timed out; LAN candidates unreachable and relay is disabled");
+                }
+                bail!("Direct connection timed out; direct-only mode is enabled");
+            }
             if !relay_server.is_empty() {
                 let switch_code = interface.get_switch_code();
                 conn = Self::request_relay(
@@ -1583,7 +1680,7 @@ impl Client {
         let res = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await;
         let pk: Option<Vec<u8>> = match res {
             Ok(pk) => pk,
-            Err(e) if typ == "WebRTC" && !relay_server.is_empty() => {
+            Err(e) if typ == "WebRTC" && !relay_server.is_empty() && !direct_only => {
                 // WebRTC won the race but identity/DTLS binding failed; fall back to a freshly
                 // coordinated relay instead of failing the whole attempt. The guard is dropped
                 // first so the bad pc is closed promptly.
@@ -1641,14 +1738,19 @@ impl Client {
             // counts as relayed — claiming a P2P path needs evidence of one.
             if conn.webrtc_relayed().await.unwrap_or(true) {
                 direct = false;
+                if direct_only {
+                    bail!("Direct connection only mode is enabled; relay is disabled");
+                }
             }
             // Secured: disarm so the returned conn keeps the pc alive.
             if let Some(guard) = webrtc_guard.take() {
                 let _ = guard.into_inner();
             }
         }
-        log::debug!("{} punch secure_connection ok", punch_type);
-        Ok((conn, direct, pk, kcp, typ))
+        let path_label =
+            connection_policy::classify_connection_path(Some(peer), direct, is_local, typ);
+        log::debug!("{} punch secure_connection ok ({})", punch_type, path_label);
+        Ok((conn, direct, pk, kcp, path_label))
     }
 
     /// Establish secure connection with the server.
@@ -2867,6 +2969,9 @@ pub struct LoginConfigHandler {
     pub policy_relay: bool,
     // The peer-scoped part of it, and the only part that may be written back to the peer.
     pub peer_relay: bool,
+    pub connection_mode: connection_policy::ConnectionMode,
+    pub prefer_lan: bool,
+    pub direct_connect_timeout_secs: Option<u64>,
     pub direct: Option<bool>,
     pub received: bool,
     switch_uuid: Option<String>,
@@ -2885,6 +2990,9 @@ pub struct LoginConfigHandler {
     pub enable_trusted_devices: bool,
     pub record_state: bool,
     pub record_permission: bool,
+    pub min_rtt_ms: Option<i32>,
+    pub last_delay_ms: Option<i32>,
+    pub decoder_name: String,
 }
 
 impl Deref for LoginConfigHandler {
@@ -2986,11 +3094,7 @@ impl LoginConfigHandler {
         // Three scopes: what was decided about this PEER, what this CLIENT is set up as (proxy),
         // and what its TRANSPORT forces (ws). Only the first may be written back to the peer's
         // config — persisting the others would make a local setup a permanent peer property.
-        self.peer_relay =
-            config::option2bool("force-always-relay", &self.get_option("force-always-relay"))
-                || force_relay;
-        self.policy_relay = self.peer_relay || Config::is_proxy();
-        self.force_relay = self.policy_relay || use_ws();
+        self.refresh_connection_policy(force_relay);
         if let Some((real_id, server, key)) = &self.other_server {
             let other_server_key = self.get_option("other-server-key");
             if !other_server_key.is_empty() && key.is_empty() {
@@ -3011,11 +3115,37 @@ impl LoginConfigHandler {
         self.shared_password = shared_password;
         self.record_state = false;
         self.record_permission = true;
+        self.min_rtt_ms = None;
+        self.last_delay_ms = None;
+        self.decoder_name.clear();
 
         // `std::env::remove_var("IS_TERMINAL_ADMIN");` is called in `session_add_sync()` - `flutter_ffi.rs`.
         let is_terminal_admin = conn_type == ConnType::TERMINAL
             && std::env::var("IS_TERMINAL_ADMIN").map_or(false, |v| v == "Y");
         self.is_terminal_admin = is_terminal_admin;
+    }
+
+    pub fn refresh_connection_policy(&mut self, force_relay: bool) {
+        let peer_force_relay =
+            config::option2bool("force-always-relay", &self.get_option("force-always-relay"));
+        self.connection_mode = connection_policy::resolve_connection_mode(
+            &self.get_option(keys::OPTION_CONNECTION_MODE),
+            &connection_policy::global_connection_mode(),
+            peer_force_relay,
+            force_relay,
+        );
+        self.peer_relay = self.connection_mode.is_relay_only();
+        self.policy_relay = self.peer_relay || Config::is_proxy();
+        self.force_relay =
+            self.policy_relay || (use_ws() && !self.connection_mode.is_direct_only());
+        self.prefer_lan = connection_policy::prefer_lan_enabled(
+            &self.get_option(keys::OPTION_PREFER_LAN),
+            &connection_policy::global_prefer_lan(),
+        );
+        self.direct_connect_timeout_secs = connection_policy::parse_direct_timeout_secs(
+            &self.get_option(keys::OPTION_DIRECT_CONNECT_TIMEOUT),
+            &connection_policy::global_direct_timeout(),
+        );
     }
 
     #[cfg(feature = "flutter")]
@@ -4061,6 +4191,13 @@ pub fn start_video_thread<F, T>(
                             let format_changed = handler.decoder.format() != format;
                             match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
                                 Ok(true) => {
+                                    let backend = handler.decoder.backend_name();
+                                    {
+                                        let mut lc = session.lc.write().unwrap();
+                                        if lc.decoder_name != backend {
+                                            lc.decoder_name = backend;
+                                        }
+                                    }
                                     video_callback(
                                         display,
                                         &mut handler.rgb,
@@ -4970,6 +5107,29 @@ pub trait Interface: Send + Clone + 'static + Sized {
 
     fn is_policy_relay(&self) -> bool {
         self.get_lch().read().unwrap().policy_relay
+    }
+
+    fn is_direct_only(&self) -> bool {
+        self.get_lch().read().unwrap().connection_mode.is_direct_only()
+    }
+
+    fn connection_mode(&self) -> connection_policy::ConnectionMode {
+        self.get_lch().read().unwrap().connection_mode
+    }
+
+    fn is_prefer_lan(&self) -> bool {
+        self.get_lch().read().unwrap().prefer_lan
+    }
+
+    fn direct_connect_timeout_secs(&self) -> Option<u64> {
+        self.get_lch().read().unwrap().direct_connect_timeout_secs
+    }
+
+    fn cached_lan_addrs(&self) -> String {
+        self.get_lch()
+            .read()
+            .unwrap()
+            .get_option(keys::OPTION_LAN_ADDRS)
     }
 
     fn get_switch_code(&self) -> String {

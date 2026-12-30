@@ -36,6 +36,38 @@ pub const ERR_HEVC_POC: i32 = HwcodecErrno::HWCODEC_ERR_HEVC_COULD_NOT_FIND_POC 
 
 crate::generate_call_macro!(call_yuv, false);
 
+#[cfg(target_os = "android")]
+static ANDROID_HW_DECODE_FAILED_H264: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "android")]
+static ANDROID_HW_DECODE_FAILED_H265: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn decoder_mode_is_software() -> bool {
+    hbb_common::config::LocalConfig::get_option(base::config::keys::OPTION_DECODER_MODE)
+        .eq_ignore_ascii_case("software")
+}
+
+#[cfg(target_os = "android")]
+fn mark_android_hw_decode_failed(format: CodecFormat) {
+    use std::sync::atomic::Ordering;
+    match format {
+        CodecFormat::H264 => ANDROID_HW_DECODE_FAILED_H264.store(true, Ordering::Relaxed),
+        CodecFormat::H265 => ANDROID_HW_DECODE_FAILED_H265.store(true, Ordering::Relaxed),
+        _ => {}
+    }
+}
+
+#[cfg(target_os = "android")]
+fn is_android_hw_decode_failed(format: CodecFormat) -> bool {
+    use std::sync::atomic::Ordering;
+    match format {
+        CodecFormat::H264 => ANDROID_HW_DECODE_FAILED_H264.load(Ordering::Relaxed),
+        CodecFormat::H265 => ANDROID_HW_DECODE_FAILED_H265.load(Ordering::Relaxed),
+        _ => false,
+    }
+}
+
 #[cfg(not(target_os = "android"))]
 lazy_static::lazy_static! {
     static ref CONFIG: std::sync::Arc<std::sync::Mutex<Option<HwCodecConfig>>> = Default::default();
@@ -80,7 +112,7 @@ impl EncoderApi for HwRamEncoder {
                     pixfmt: DEFAULT_PIXFMT,
                     align: HW_STRIDE_ALIGN as _,
                     kbs: bitrate as i32,
-                    fps: DEFAULT_FPS,
+                    fps: crate::codec::encoder_target_fps(),
                     gop,
                     quality: DEFAULT_HW_QUALITY,
                     rc,
@@ -310,6 +342,7 @@ impl HwRamEncoder {
 pub struct HwRamDecoder {
     decoder: Decoder,
     pub info: CodecInfo,
+    hw_decode_failures: u8,
 }
 
 impl HwRamDecoder {
@@ -329,7 +362,7 @@ impl HwRamDecoder {
             }
             _ => {}
         }
-        if enable_hwcodec_option() {
+        if enable_hwcodec_option() && !decoder_mode_is_software() {
             let best = CodecInfo::prioritized(HwCodecConfig::get().ram_decode);
             match format {
                 CodecFormat::H264 => {
@@ -348,29 +381,135 @@ impl HwRamDecoder {
         info
     }
 
+    fn soft_info(format: CodecFormat) -> Option<CodecInfo> {
+        let soft = CodecInfo::soft();
+        match format {
+            CodecFormat::H264 => soft.h264,
+            CodecFormat::H265 => soft.h265,
+            _ => None,
+        }
+    }
+
+    fn is_info_hardware(info: &CodecInfo) -> bool {
+        info.hwdevice != hwcodec::ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE
+            || info.name.contains("mediacodec")
+            || info.name.contains("nvdec")
+            || info.name.contains("qsv")
+            || info.name.contains("vaapi")
+            || info.name.contains("videotoolbox")
+            || info.name.contains("amf")
+            || info.name.contains("cuvid")
+    }
+
+    pub fn backend_label(&self) -> String {
+        if Self::is_info_hardware(&self.info) {
+            format!("{} (HW)", self.info.name)
+        } else {
+            format!("{} (SW {}T)", self.info.name, self.decoder.ctx.thread_count)
+        }
+    }
+
     pub fn new(format: CodecFormat) -> ResultType<Self> {
         let info = HwRamDecoder::try_get(format);
         log::info!("try create {info:?} ram decoder");
         let Some(info) = info else {
             bail!("unsupported format: {:?}", format);
         };
+        let threads = crate::codec::decode_thread_num(16) as _;
         let ctx = DecodeContext {
             name: info.name.clone(),
             device_type: info.hwdevice.clone(),
-            thread_count: codec_thread_num(16) as _,
+            thread_count: threads,
         };
         match Decoder::new(ctx) {
-            Ok(decoder) => Ok(HwRamDecoder { decoder, info }),
+            Ok(decoder) => Ok(HwRamDecoder {
+                decoder,
+                info,
+                hw_decode_failures: 0,
+            }),
             Err(_) => {
-                HwCodecConfig::clear(false, false);
+                if Self::is_info_hardware(&info) {
+                    log::warn!(
+                        "Hardware ram decoder {} failed to initialize, falling back to software",
+                        info.name
+                    );
+                    #[cfg(target_os = "android")]
+                    mark_android_hw_decode_failed(format);
+                    #[cfg(not(target_os = "android"))]
+                    HwCodecConfig::clear(false, false);
+                    if let Some(soft) = Self::soft_info(format) {
+                        let soft_ctx = DecodeContext {
+                            name: soft.name.clone(),
+                            device_type: soft.hwdevice.clone(),
+                            thread_count: threads,
+                        };
+                        if let Ok(decoder) = Decoder::new(soft_ctx) {
+                            log::info!(
+                                "Fallback software ram decoder {} created ({} threads)",
+                                soft.name,
+                                threads
+                            );
+                            return Ok(HwRamDecoder {
+                                decoder,
+                                info: soft,
+                                hw_decode_failures: 0,
+                            });
+                        }
+                    }
+                } else {
+                    HwCodecConfig::clear(false, false);
+                }
                 Err(anyhow!(format!("Failed to create decoder")))
             }
         }
     }
     pub fn decode<'a>(&'a mut self, data: &[u8]) -> ResultType<Vec<HwRamDecoderImage<'a>>> {
         match self.decoder.decode(data) {
-            Ok(v) => Ok(v.iter().map(|f| HwRamDecoderImage { frame: f }).collect()),
-            Err(e) => Err(anyhow!(e)),
+            Ok(v) => {
+                self.hw_decode_failures = 0;
+                Ok(v.iter().map(|f| HwRamDecoderImage { frame: f }).collect())
+            }
+            Err(e) => {
+                if Self::is_info_hardware(&self.info) {
+                    self.hw_decode_failures = self.hw_decode_failures.saturating_add(1);
+                    if self.hw_decode_failures >= 3 {
+                        let format = match self.info.format {
+                            DataFormat::H264 => CodecFormat::H264,
+                            DataFormat::H265 => CodecFormat::H265,
+                            _ => CodecFormat::Unknown,
+                        };
+                        log::warn!(
+                            "Hardware ram decoder {} failed {} consecutive frames, falling back to software",
+                            self.info.name,
+                            self.hw_decode_failures
+                        );
+                        #[cfg(target_os = "android")]
+                        mark_android_hw_decode_failed(format);
+                        #[cfg(not(target_os = "android"))]
+                        HwCodecConfig::clear(false, false);
+                        if let Some(soft) = Self::soft_info(format) {
+                            let threads = crate::codec::decode_thread_num(16) as _;
+                            let soft_ctx = DecodeContext {
+                                name: soft.name.clone(),
+                                device_type: soft.hwdevice.clone(),
+                                thread_count: threads,
+                            };
+                            if let Ok(decoder) = Decoder::new(soft_ctx) {
+                                self.decoder = decoder;
+                                self.info = soft;
+                                self.hw_decode_failures = 0;
+                                if let Ok(v) = self.decoder.decode(data) {
+                                    return Ok(v
+                                        .iter()
+                                        .map(|f| HwRamDecoderImage { frame: f })
+                                        .collect());
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(anyhow!(e))
+            }
         }
     }
 }
@@ -556,6 +695,8 @@ impl HwCodecConfig {
                 },
             ];
             let mut e = vec![];
+            let mut d = vec![];
+            let allow_hw_decode = !decoder_mode_is_software();
             if let Some(info) = info {
                 ts.iter().for_each(|t| {
                     let codecs: Vec<_> = info
@@ -594,11 +735,48 @@ impl HwCodecConfig {
                             priority: 0,
                         });
                     }
+
+                    let codec_fmt = match t.data_format {
+                        DataFormat::H264 => CodecFormat::H264,
+                        DataFormat::H265 => CodecFormat::H265,
+                        _ => CodecFormat::Unknown,
+                    };
+                    if allow_hw_decode && !is_android_hw_decode_failed(codec_fmt) {
+                        let decoders: Vec<_> = info
+                            .codecs
+                            .iter()
+                            .filter(|c| {
+                                !c.is_encoder
+                                    && c.mime_type.as_str() == get_mime_type(t.data_format)
+                                    && (c.nv12 || c.surface)
+                                    && c.hw == Some(true)
+                            })
+                            .collect();
+                        let best_dec = decoders
+                            .iter()
+                            .max_by_key(|c| {
+                                (
+                                    c.low_latency == Some(true),
+                                    c.max_width.saturating_mul(c.max_height),
+                                )
+                            })
+                            .map(|c| c.name.clone());
+                        if let Some(best_dec) = best_dec {
+                            d.push(CodecInfo {
+                                name: format!("{}_mediacodec", t.name_prefix),
+                                mc_name: Some(best_dec),
+                                format: t.data_format,
+                                hwdevice: hwcodec::ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE,
+                                priority: 0,
+                            });
+                        }
+                    }
                 });
             }
-            log::debug!("e: {e:?}");
+            log::debug!("e: {e:?}, d: {d:?}");
             HwCodecConfig {
                 ram_encode: e,
+                ram_decode: d,
                 ..Default::default()
             }
         }

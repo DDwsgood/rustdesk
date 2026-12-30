@@ -332,6 +332,13 @@ impl RendezvousMediator {
         tokio::spawn(async move {
             direct_server(server_cloned).await;
         });
+        #[cfg(not(target_os = "ios"))]
+        {
+            let server_cloned = server.clone();
+            tokio::spawn(async move {
+                secure_lan_server(server_cloned).await;
+            });
+        }
         #[cfg(target_os = "android")]
         let start_lan_listening = true;
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1405,6 +1412,91 @@ fn get_direct_port() -> i32 {
         port = RENDEZVOUS_PORT + 2;
     }
     port
+}
+
+#[cfg(not(target_os = "ios"))]
+static ACTIVE_SECURE_LAN_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+pub fn get_secure_lan_port() -> u16 {
+    (RENDEZVOUS_PORT + 4) as u16
+}
+
+pub fn active_secure_lan_port() -> u16 {
+    #[cfg(not(target_os = "ios"))]
+    {
+        ACTIVE_SECURE_LAN_PORT.load(Ordering::Relaxed)
+    }
+    #[cfg(target_os = "ios")]
+    {
+        0
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+async fn secure_lan_server(server: ServerPtr) {
+    let mut listener = None;
+    loop {
+        let disabled = config::is_disable_tcp_listen()
+            || option2bool("stop-service", &Config::get_option("stop-service"))
+            || Config::get_option(base::config::keys::OPTION_PREFER_LAN) == "N";
+        if !disabled && listener.is_none() {
+            let target_port = get_secure_lan_port();
+            match hbb_common::tcp::listen_any(target_port as _).await {
+                Ok(l) => {
+                    let port = l.local_addr().map(|a| a.port()).unwrap_or(target_port);
+                    ACTIVE_SECURE_LAN_PORT.store(port, Ordering::Relaxed);
+                    log::info!("Secure LAN server listening on port {}", port);
+                    listener = Some(l);
+                }
+                Err(err) => {
+                    ACTIVE_SECURE_LAN_PORT.store(0, Ordering::Relaxed);
+                    log::debug!(
+                        "Failed to start secure LAN server on port {}: {}",
+                        target_port,
+                        err
+                    );
+                    sleep(5.).await;
+                }
+            }
+        }
+        if let Some(l) = listener.as_mut() {
+            if disabled {
+                log::info!("Exit secure LAN listen");
+                ACTIVE_SECURE_LAN_PORT.store(0, Ordering::Relaxed);
+                listener = None;
+                continue;
+            }
+            if let Ok(Ok((stream, addr))) = hbb_common::timeout(1000, l.accept()).await {
+                let peer_addr = hbb_common::try_into_v4(addr);
+                if !crate::client::connection_policy::is_local_lan_ip(peer_addr.ip()) {
+                    log::warn!("Rejected non-LAN peer on secure LAN port: {}", peer_addr);
+                    continue;
+                }
+                stream.set_nodelay(true).ok();
+                log::info!("Secure LAN connection from {}", peer_addr);
+                let local_addr = stream
+                    .local_addr()
+                    .unwrap_or(Config::get_any_listen_addr(true));
+                let server = server.clone();
+                tokio::spawn(async move {
+                    allow_err!(
+                        crate::server::create_tcp_connection(
+                            server,
+                            hbb_common::Stream::from(stream, local_addr),
+                            peer_addr,
+                            true,
+                            ConnectionMeta::default(),
+                        )
+                        .await
+                    );
+                });
+            } else {
+                sleep(0.1).await;
+            }
+        } else {
+            sleep(1.).await;
+        }
+    }
 }
 
 async fn direct_server(server: ServerPtr) {

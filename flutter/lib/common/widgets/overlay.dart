@@ -573,7 +573,7 @@ class QualityMonitor extends StatelessWidget {
                 maxLines: 1)),
         Spacer(flex: 1),
         Expanded(
-            flex: 8,
+            flex: 9,
             child: AutoSizeText(value ?? '',
                 style: TextStyle(color: rightColor ?? Colors.white),
                 maxLines: 1)),
@@ -581,38 +581,77 @@ class QualityMonitor extends StatelessWidget {
     );
   }
 
+  String _formatTargetBitrate(String? rawKbps) {
+    if (rawKbps == null || rawKbps.isEmpty) return '-';
+    final kbps = double.tryParse(rawKbps);
+    if (kbps == null) return '${rawKbps}kb';
+    if (kbps >= 1000) {
+      return '${(kbps / 1000.0).toStringAsFixed(1)} Mbps';
+    }
+    return '${kbps.round()} kbps';
+  }
+
   @override
   Widget build(BuildContext context) => ChangeNotifierProvider.value(
       value: qualityMonitorModel,
       child: Consumer<QualityMonitorModel>(
-          builder: (context, qualityMonitorModel, child) => qualityMonitorModel
-                  .show
-              ? Container(
-                  constraints: BoxConstraints(maxWidth: 200),
-                  padding: const EdgeInsets.all(8),
-                  color: MyTheme.canvasColor.withAlpha(150),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      _row("Speed", qualityMonitorModel.data.speed ?? '-'),
-                      _row("FPS", qualityMonitorModel.data.fps ?? '-'),
-                      // let delay be 0 if fps is 0
-                      _row(
-                          "Delay",
-                          "${qualityMonitorModel.data.delay == null ? '-' : (qualityMonitorModel.data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay}ms",
-                          rightColor: Colors.green),
-                      _row("Target Bitrate",
-                          "${qualityMonitorModel.data.targetBitrate ?? '-'}kb"),
-                      _row(
-                          "Codec", qualityMonitorModel.data.codecFormat ?? '-'),
-                      _row("Chroma", qualityMonitorModel.data.chroma ?? '-'),
-                      if (qualityMonitorModel.webrtcTransport != null)
-                        _row("Transport",
-                            qualityMonitorModel.webrtcTransport!),
-                    ],
-                  ),
-                )
-              : const SizedBox.shrink()));
+          builder: (context, qualityMonitorModel, child) {
+        if (!qualityMonitorModel.show) {
+          return const SizedBox.shrink();
+        }
+        final data = qualityMonitorModel.data;
+        final isStatic = (data.fps ?? '').replaceAll(' ', '').replaceAll('0', '').isEmpty;
+        final delayVal = data.delay == null ? '-' : (isStatic ? '0' : data.delay);
+        final pathLabel = qualityMonitorModel.connectionPathLabel;
+        final detailed = qualityMonitorModel.detailed;
+        final speedDisplay = data.speedMbps ?? data.speed ?? '-';
+        final codecDisplay = data.decoderName ?? data.codecFormat ?? '-';
+        return GestureDetector(
+          onTap: qualityMonitorModel.toggleDetailed,
+          child: Container(
+            constraints: BoxConstraints(maxWidth: detailed ? 260 : 220),
+            padding: const EdgeInsets.all(8),
+            color: MyTheme.canvasColor.withAlpha(165),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (pathLabel != null)
+                  _row(translate("Path"), pathLabel,
+                      rightColor: pathLabel.contains('LAN')
+                          ? Colors.lightGreenAccent
+                          : (pathLabel.contains('Relay')
+                              ? Colors.orangeAccent
+                              : Colors.cyanAccent)),
+                _row(translate("Speed"), speedDisplay),
+                if (detailed && data.speed != null && data.speedMbps != null)
+                  _row("Raw", data.speed!),
+                _row("FPS", data.fps ?? '-'),
+                if (detailed && (data.recvFps != null || data.decodeFps != null))
+                  _row(
+                      "Recv / Dec",
+                      "${data.recvFps ?? '-'} / ${data.decodeFps ?? '-'}"),
+                _row(translate("Delay"), "${delayVal}ms",
+                    rightColor: Colors.green),
+                if (detailed && data.baseRtt != null)
+                  _row(
+                      "RTT / Queue",
+                      "${data.baseRtt}ms / +${data.excessDelay ?? '0'}ms"),
+                _row(translate("Target bitrate"),
+                    _formatTargetBitrate(data.targetBitrate)),
+                _row(translate("Codec"), codecDisplay),
+                _row("Chroma", data.chroma ?? '-'),
+                if (detailed && data.queueLen != null)
+                  _row("Pending", "${data.queueLen}"),
+                if (detailed && data.limitReason != null)
+                  _row(translate("Bottleneck"), translate(data.limitReason!),
+                      rightColor: Colors.amberAccent),
+                if (qualityMonitorModel.webrtcTransport != null)
+                  _row("Transport", qualityMonitorModel.webrtcTransport!),
+              ],
+            ),
+          ),
+        );
+      }));
 }
 
 class BlockableOverlayState extends OverlayKeyState {

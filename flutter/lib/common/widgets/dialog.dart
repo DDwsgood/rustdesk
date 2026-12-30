@@ -2017,6 +2017,308 @@ void trackpadSpeedDialog(SessionID sessionId, FFI ffi) {
   });
 }
 
+void inputSensitivityDialog(SessionID sessionId, FFI ffi) {
+  final inputModel = ffi.inputModel;
+  var mouseSpeed = inputModel.mouseSensitivity.toDouble();
+  var separateAxes =
+      inputModel.mouseSensitivityX != null || inputModel.mouseSensitivityY != null;
+  var mouseSpeedX =
+      (inputModel.mouseSensitivityX ?? inputModel.mouseSensitivity).toDouble();
+  var mouseSpeedY =
+      (inputModel.mouseSensitivityY ?? inputModel.mouseSensitivity).toDouble();
+  var wheelSpeed = inputModel.wheelSensitivity.toDouble();
+  var trackpadSpeed = inputModel.trackpadSpeed
+      .clamp(kMinMouseSensitivity, kMaxMouseSensitivity)
+      .toDouble();
+  var isSubmitting = false;
+
+  ffi.dialogManager.show((setState, close, context) {
+    Future<void> save() async {
+      if (isSubmitting) return;
+      setState(() => isSubmitting = true);
+      try {
+        await bind.sessionSetOption(
+            sessionId: sessionId,
+            name: kOptionMouseSensitivity,
+            value: mouseSpeed.round().toString());
+        await bind.sessionSetOption(
+            sessionId: sessionId,
+            name: kOptionMouseSensitivityX,
+            value: separateAxes ? mouseSpeedX.round().toString() : '');
+        await bind.sessionSetOption(
+            sessionId: sessionId,
+            name: kOptionMouseSensitivityY,
+            value: separateAxes ? mouseSpeedY.round().toString() : '');
+        await bind.sessionSetOption(
+            sessionId: sessionId,
+            name: kOptionWheelSensitivity,
+            value: wheelSpeed.round().toString());
+        await bind.sessionSetTrackpadSpeed(
+            sessionId: sessionId, value: trackpadSpeed.round());
+        await inputModel.updateInputSensitivity();
+        await inputModel.updateTrackpadSpeed();
+        close();
+      } catch (e) {
+        debugPrint('Failed to save input sensitivity: $e');
+        BotToast.showText(
+          text: translate('Failed'),
+          contentColor: Colors.red,
+        );
+        setState(() => isSubmitting = false);
+      }
+    }
+
+    Widget sliderRow(
+        String label, double value, ValueChanged<double> onChanged) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(label),
+              Text('${value.round()}%',
+                  style: const TextStyle(fontWeight: FontWeight.w600)),
+            ],
+          ),
+          Slider(
+            value: value,
+            min: kMinMouseSensitivity.toDouble(),
+            max: kMaxMouseSensitivity.toDouble(),
+            divisions: (kMaxMouseSensitivity - kMinMouseSensitivity) ~/ 5,
+            onChanged: isSubmitting ? null : onChanged,
+          ),
+        ],
+      );
+    }
+
+    return CustomAlertDialog(
+      title: Text(translate('Mouse sensitivity')),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (!separateAxes)
+              sliderRow(translate('Mouse speed'), mouseSpeed, (v) {
+                setState(() {
+                  mouseSpeed = v;
+                  mouseSpeedX = v;
+                  mouseSpeedY = v;
+                });
+              }),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(translate('Separate horizontal and vertical speed')),
+              value: separateAxes,
+              onChanged: isSubmitting
+                  ? null
+                  : (v) => setState(() {
+                        separateAxes = v;
+                        if (v) {
+                          mouseSpeedX = mouseSpeed;
+                          mouseSpeedY = mouseSpeed;
+                        }
+                      }),
+            ),
+            if (separateAxes) ...[
+              sliderRow('${translate('Mouse speed')} (X)', mouseSpeedX, (v) {
+                setState(() => mouseSpeedX = v);
+              }),
+              sliderRow('${translate('Mouse speed')} (Y)', mouseSpeedY, (v) {
+                setState(() => mouseSpeedY = v);
+              }),
+            ],
+            sliderRow(translate('Wheel sensitivity'), wheelSpeed, (v) {
+              setState(() => wheelSpeed = v);
+            }),
+            sliderRow(translate('Trackpad speed'), trackpadSpeed, (v) {
+              setState(() => trackpadSpeed = v);
+            }),
+            if (inputModel.isRelativeMouseModeSupported)
+              Obx(() => SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(translate('Relative mouse mode')),
+                    value: inputModel.relativeMouseMode.value,
+                    onChanged: isSubmitting
+                        ? null
+                        : (v) => inputModel.setRelativeMouseMode(v),
+                  )),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: isSubmitting
+                    ? null
+                    : () => setState(() {
+                          mouseSpeed = kDefaultMouseSensitivity.toDouble();
+                          separateAxes = false;
+                          mouseSpeedX = kDefaultMouseSensitivity.toDouble();
+                          mouseSpeedY = kDefaultMouseSensitivity.toDouble();
+                          wheelSpeed = kDefaultWheelSensitivity.toDouble();
+                          trackpadSpeed = kDefaultTrackpadSpeed.toDouble();
+                        }),
+                child: Text(translate('Reset to defaults')),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        dialogButton('Cancel',
+            onPressed: isSubmitting ? null : close, isOutline: true),
+        dialogButton('OK', onPressed: isSubmitting ? null : save),
+      ],
+      onSubmit: isSubmitting ? null : save,
+      onCancel: isSubmitting ? null : close,
+    );
+  });
+}
+
+void retryDirectConnectionDialog(SessionID sessionId, FFI ffi) {
+  ffi.dialogManager.show((setState, close, context) {
+    return CustomAlertDialog(
+      title: Text(translate('Retry direct connection')),
+      content: Text(translate('This will reconnect the remote session.')),
+      actions: [
+        dialogButton('Cancel', onPressed: close, isOutline: true),
+        dialogButton('OK', onPressed: () {
+          close();
+          bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
+        }),
+      ],
+      onCancel: close,
+    );
+  });
+}
+
+void directTimeoutDialog(
+    OverlayDialogManager dialogManager, VoidCallback onSaved) {
+  final controller = TextEditingController(
+      text: bind.mainGetLocalOption(key: kOptionDirectConnectTimeout));
+  dialogManager.show((setState, close, context) {
+    Future<void> submit() async {
+      final raw = controller.text.trim();
+      if (raw.isNotEmpty) {
+        final v = int.tryParse(raw);
+        if (v == null || v < 1 || v > 30) {
+          BotToast.showText(
+            text: '${translate('Invalid format')}: 1-30',
+            contentColor: Colors.red,
+          );
+          return;
+        }
+      }
+      await bind.mainSetLocalOption(
+          key: kOptionDirectConnectTimeout, value: raw);
+      onSaved();
+      close();
+    }
+
+    return CustomAlertDialog(
+      title: Text(translate('Direct connection timeout')),
+      content: TextField(
+        controller: controller,
+        keyboardType: TextInputType.number,
+        decoration: InputDecoration(
+          hintText: '1-30 (${translate('Seconds')})',
+        ),
+      ),
+      actions: [
+        dialogButton('Cancel', onPressed: close, isOutline: true),
+        dialogButton('OK', onPressed: submit),
+      ],
+      onSubmit: submit,
+      onCancel: close,
+    );
+  });
+}
+
+Future<void> accessibilityDiagnosticsDialog(
+    OverlayDialogManager dialogManager) async {
+  if (!isAndroid) return;
+  Future<Map<String, dynamic>> fetchDiag() async {
+    try {
+      final raw = await gFFI.invokeMethod(AndroidChannel.kGetInputDiagnostics);
+      if (raw is Map) {
+        return raw.map((k, v) => MapEntry(k.toString(), v));
+      }
+    } catch (e) {
+      debugPrint('Failed to fetch accessibility diagnostics: $e');
+    }
+    return {'status': 'unknown'};
+  }
+
+  var diag = await fetchDiag();
+
+  String statusText(String status) {
+    switch (status) {
+      case 'connected':
+        return translate('Connected');
+      case 'degraded':
+        return translate('Degraded');
+      case 'fault_suspected':
+        return translate('Accessibility service disconnected');
+      case 'disconnected':
+        return translate('Disconnected');
+      case 'disabled':
+        return translate('Off');
+      default:
+        return translate('Unknown');
+    }
+  }
+
+  dialogManager.show((setState, close, context) {
+    final status = (diag['status'] ?? 'unknown').toString();
+    final enabled = diag['enabledInSettings'] == true;
+    final bound = diag['bound'] == true;
+    final canFilterKeys = diag['canFilterKeys'] == true;
+    final fault = status == 'fault_suspected';
+
+    return CustomAlertDialog(
+      title: Text(translate('Accessibility diagnostics')),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('${translate('Status')}: ${statusText(status)}',
+                style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    color: status == 'connected'
+                        ? Colors.green
+                        : (fault ? Colors.orange : null))),
+            const SizedBox(height: 8),
+            Text(
+                '${translate('Accessibility permission')}: ${enabled ? translate('On') : translate('Off')}'),
+            Text(
+                '${translate('Key capture service')}: ${bound ? translate('Connected') : translate('Not connected')}'),
+            Text(
+                '${translate('Special keys')}: ${canFilterKeys ? translate('Available') : translate('Unavailable')}'),
+            if (fault) ...[
+              const SizedBox(height: 12),
+              Text(
+                translate('accessibility_fault_recovery_tip'),
+                style: const TextStyle(fontSize: 13),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        dialogButton('Check status', onPressed: () async {
+          final next = await fetchDiag();
+          setState(() => diag = next);
+        }, isOutline: true),
+        dialogButton('Open accessibility settings', onPressed: () {
+          AndroidPermissionManager.startAction(kActionAccessibilitySettings);
+        }, isOutline: true),
+        dialogButton('Close', onPressed: close),
+      ],
+      onCancel: close,
+    );
+  });
+}
+
 void deleteConfirmDialog(Function onSubmit, String title) async {
   gFFI.dialogManager.show(
     (setState, close, context) {

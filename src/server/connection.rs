@@ -2064,8 +2064,40 @@ impl Connection {
         }
 
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        {
+            let lan_port = crate::rendezvous_mediator::active_secure_lan_port();
+            if lan_port > 0 {
+                let lan_addrs: Vec<String> =
+                    crate::client::connection_policy::collect_local_lan_addrs(lan_port)
+                        .into_iter()
+                        .map(|a| a.to_string())
+                        .collect();
+                if !lan_addrs.is_empty() {
+                    platform_additions.insert("secure_lan_addrs".into(), json!(lan_addrs));
+                }
+            }
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         if !platform_additions.is_empty() {
             pi.platform_additions = serde_json::to_string(&platform_additions).unwrap_or("".into());
+        }
+        #[cfg(target_os = "android")]
+        {
+            let lan_port = crate::rendezvous_mediator::active_secure_lan_port();
+            if lan_port > 0 {
+                let lan_addrs: Vec<String> =
+                    crate::client::connection_policy::collect_local_lan_addrs(lan_port)
+                        .into_iter()
+                        .map(|a| a.to_string())
+                        .collect();
+                if !lan_addrs.is_empty() {
+                    let mut platform_additions = serde_json::Map::new();
+                    platform_additions.insert("secure_lan_addrs".into(), json!(lan_addrs));
+                    pi.platform_additions =
+                        serde_json::to_string(&platform_additions).unwrap_or("".into());
+                }
+            }
         }
 
         if self.is_port_forward() {

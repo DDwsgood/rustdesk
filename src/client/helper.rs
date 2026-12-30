@@ -6,11 +6,19 @@ use std::collections::HashMap;
 #[derive(Debug, Default)]
 pub struct QualityStatus {
     pub speed: Option<String>,
+    pub speed_mbps: Option<String>,
     pub fps: HashMap<usize, i32>,
+    pub recv_fps: HashMap<usize, i32>,
+    pub decode_fps: HashMap<usize, i32>,
     pub delay: Option<i32>,
+    pub base_rtt: Option<i32>,
+    pub excess_delay: Option<i32>,
     pub target_bitrate: Option<i32>,
     pub codec_format: Option<CodecFormat>,
     pub chroma: Option<String>,
+    pub decoder_name: Option<String>,
+    pub queue_len: Option<usize>,
+    pub limit_reason: Option<String>,
 }
 
 #[inline]

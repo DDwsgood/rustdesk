@@ -391,14 +391,24 @@ impl<T: InvokeUiSession> Remote<T> {
                                 continue;
                             }
                             fps_instant = Instant::now();
-                            let mut speed = self.data_count.swap(0, Ordering::Relaxed);
-                            speed = speed * 1000 / elapsed as usize;
-                            let speed = format!("{:.2}kB/s", speed as f32 / 1024 as f32);
+                            let bytes_per_sec = self.data_count.swap(0, Ordering::Relaxed) * 1000 / elapsed as usize;
+                            let speed = format!("{:.2}kB/s", bytes_per_sec as f32 / 1024 as f32);
+                            let speed_mbps = format!("{:.2} Mbps", bytes_per_sec as f64 * 8.0 / 1_000_000.0);
 
                             let fps = self.video_threads.iter().map(|(k, v)| {
                                 // Correcting the inaccuracy of status_timer
                                 (k.clone(), (*v.frame_count.read().unwrap() as i32) * 1000 / elapsed as i32)
                             }).collect::<HashMap<usize, i32>>();
+                            let recv_fps = self.video_threads.iter().map(|(k, v)| {
+                                (k.clone(), (v.recv_frame_count.swap(0, Ordering::Relaxed) as i32) * 1000 / elapsed as i32)
+                            }).collect::<HashMap<usize, i32>>();
+                            let decode_fps = self.video_threads.iter().filter_map(|(k, v)| {
+                                (*v.decode_fps.read().unwrap()).map(|dfps| (*k, dfps as i32))
+                            }).collect::<HashMap<usize, i32>>();
+                            let max_queue_len = self.video_threads.values()
+                                .map(|v| v.video_queue.read().unwrap().len())
+                                .max()
+                                .unwrap_or(0);
                             self.video_threads.iter().for_each(|(_, v)| {
                                 *v.frame_count.write().unwrap() = 0;
                             });
@@ -415,11 +425,51 @@ impl<T: InvokeUiSession> Remote<T> {
                             } else {
                                 Some(self.video_format.clone())
                             };
+                            let (decoder_name, target_fps, base_rtt, excess_delay) = {
+                                let lc = self.handler.lc.read().unwrap();
+                                let target_fps = lc.custom_fps.lock().unwrap().unwrap_or(30) as i32;
+                                let excess = match (lc.last_delay_ms, lc.min_rtt_ms) {
+                                    (Some(d), Some(b)) => Some((d - b).max(0)),
+                                    _ => None,
+                                };
+                                (
+                                    if lc.decoder_name.is_empty() { None } else { Some(lc.decoder_name.clone()) },
+                                    target_fps,
+                                    lc.min_rtt_ms,
+                                    excess,
+                                )
+                            };
+                            let max_render_fps = fps.values().copied().max().unwrap_or(0);
+                            let min_decode_fps = decode_fps.values().copied().min();
+                            let limit_reason = if max_render_fps == 0 {
+                                Some("Static screen".to_owned())
+                            } else if max_queue_len > 2
+                                && min_decode_fps.is_some_and(|d| d < target_fps)
+                            {
+                                Some("Client decode".to_owned())
+                            } else if excess_delay.is_some_and(|e| e >= 100) {
+                                Some("Network queue".to_owned())
+                            } else if decoder_name.as_deref().is_some_and(|n| n.contains("(SW"))
+                                && max_render_fps + 5 < target_fps
+                                && min_decode_fps.is_some_and(|d| d < target_fps)
+                            {
+                                Some("Software decode".to_owned())
+                            } else {
+                                None
+                            };
                             self.handler.update_quality_status(QualityStatus {
                                 speed: Some(speed),
+                                speed_mbps: Some(speed_mbps),
                                 fps,
+                                recv_fps,
+                                decode_fps,
+                                base_rtt,
+                                excess_delay,
                                 chroma,
                                 codec_format,
+                                decoder_name,
+                                queue_len: Some(max_queue_len),
+                                limit_reason,
                                 ..Default::default()
                             });
                         }
@@ -1713,6 +1763,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     let Some(thread) = self.video_threads.get_mut(&display) else {
                         return true;
                     };
+                    thread.recv_frame_count.fetch_add(1, Ordering::Relaxed);
                     if Self::contains_key_frame(&vf) {
                         thread
                             .video_sender
@@ -2619,6 +2670,25 @@ impl<T: InvokeUiSession> Remote<T> {
                 .map(|v| v.as_bool())
                 .flatten()
                 .unwrap_or(false);
+            if let Some(arr) = platform_additions
+                .get("secure_lan_addrs")
+                .and_then(|v| v.as_array())
+            {
+                let raw: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_owned()))
+                    .collect();
+                let filtered = crate::client::connection_policy::filter_lan_addr_strings(&raw);
+                if !filtered.is_empty() {
+                    if let Ok(serialized) = serde_json::to_string(&filtered) {
+                        self.handler
+                            .lc
+                            .write()
+                            .unwrap()
+                            .set_option(keys::OPTION_LAN_ADDRS.to_owned(), serialized);
+                    }
+                }
+            }
         }
     }
 
@@ -2891,12 +2961,14 @@ impl<T: InvokeUiSession> Remote<T> {
         let (video_sender, video_receiver) = std::sync::mpsc::channel::<MediaData>();
         let decode_fps = Arc::new(RwLock::new(None));
         let frame_count = Arc::new(RwLock::new(0));
+        let recv_frame_count = Arc::new(AtomicUsize::new(0));
         let discard_queue = Arc::new(RwLock::new(false));
         let video_thread = VideoThread {
             video_queue: video_queue.clone(),
             video_sender,
             decode_fps: decode_fps.clone(),
             frame_count: frame_count.clone(),
+            recv_frame_count,
             fps_control: Default::default(),
             discard_queue: discard_queue.clone(),
         };
@@ -3147,6 +3219,7 @@ struct VideoThread {
     video_sender: MediaSender,
     decode_fps: Arc<RwLock<Option<usize>>>,
     frame_count: Arc<RwLock<usize>>,
+    recv_frame_count: Arc<AtomicUsize>,
     discard_queue: Arc<RwLock<bool>>,
     fps_control: FpsControl,
 }
@@ -3237,6 +3310,7 @@ mod tests {
                 video_sender,
                 decode_fps: Arc::new(RwLock::new(Some(23))),
                 frame_count: Default::default(),
+                recv_frame_count: Default::default(),
                 discard_queue: Default::default(),
                 fps_control: Default::default(),
             },

@@ -44,8 +44,61 @@ customImageQualityWidget(
     debouncerQuality.value = qualityValue.value;
   }
 
+  // At 2560x1440 (3000 kbps base), ratio = quality * 2 / 100 => 100% ~= 6.0 Mbps.
+  String formatEstimatedMbps(double quality) {
+    final mbps = quality * 0.06;
+    if (mbps >= 10.0) {
+      return '~${mbps.toStringAsFixed(0)} Mbps';
+    }
+    return '~${mbps.toStringAsFixed(1)} Mbps';
+  }
+
+  void applyPreset(double quality, double fps) {
+    final maxQ = showMoreQuality ? kMaxMoreQuality : kMaxQuality;
+    final clampedQ = quality.clamp(kMinQuality, maxQ);
+    if (clampedQ > kMaxQuality && showMoreQuality) {
+      moreQualityChecked.value = true;
+    }
+    qualityValue.value = clampedQ;
+    debouncerQuality.value = clampedQ;
+    if (showFps) {
+      final clampedFps = fps.clamp(kMinFps, kMaxFps);
+      fpsValue.value = clampedFps;
+      debouncerFps.value = clampedFps;
+    }
+  }
+
+  final presets = <(String, double, double)>[
+    ('Power saver', 35, 24),
+    ('Smooth', 100, 60),
+    ('Balanced', 200, 60),
+    ('High quality', 335, 60),
+    ('High FPS', 420, 120),
+    ('LAN boost', 670, 120),
+  ];
+
   return Column(
     children: [
+      if (setQuality != null)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: presets
+                .where((p) => showMoreQuality || p.$2 <= kMaxQuality)
+                .map((p) => ActionChip(
+                      label: Text(
+                        showFps
+                            ? '${translate(p.$1)} (${p.$3.round()} / ${formatEstimatedMbps(p.$2).replaceFirst('~', '')})'
+                            : '${translate(p.$1)} (${formatEstimatedMbps(p.$2).replaceFirst('~', '')})',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      onPressed: () => applyPreset(p.$2, p.$3),
+                    ))
+                .toList(),
+          ),
+        ),
       Obx(() => Row(
             children: [
               Expanded(
@@ -66,16 +119,16 @@ customImageQualityWidget(
                 ),
               ),
               Expanded(
-                  flex: 1,
+                  flex: 2,
                   child: Text(
-                    '${qualityValue.value.round()}%',
-                    style: const TextStyle(fontSize: 15),
+                    '${qualityValue.value.round()}% (${formatEstimatedMbps(qualityValue.value)})',
+                    style: const TextStyle(fontSize: 13),
                   )),
               Expanded(
                   flex: isMobile ? 2 : 1,
                   child: Text(
                     translate('Bitrate'),
-                    style: const TextStyle(fontSize: 15),
+                    style: const TextStyle(fontSize: 14),
                   )),
               // mobile doesn't have enough space
               if (showMoreQuality && !isMobile)

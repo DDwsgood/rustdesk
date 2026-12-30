@@ -140,6 +140,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     HardwareKeyboard.instance.addHandler(_handleLocalKeyEvent);
     if (isAndroid) {
       gFFI.invokeMethod("enable_key_capture", true);
+      if (bind.mainGetLocalOption(key: kOptionWifiLowLatency) != 'N') {
+        gFFI.invokeMethod(AndroidChannel.kSetWifiLowLatency, true);
+      }
     }
     gFFI.inputModel.listenToMouse(true);
     gFFI.qualityMonitorModel.checkShowQualityMonitor(sessionId);
@@ -190,8 +193,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   @override
   Future<void> dispose() async {
     HardwareKeyboard.instance.removeHandler(_handleLocalKeyEvent);
+    inputModel.releaseHeldModifiers();
     if (isAndroid) {
       gFFI.invokeMethod("enable_key_capture", false);
+      gFFI.invokeMethod(AndroidChannel.kSetWifiLowLatency, false);
     }
     WidgetsBinding.instance.removeObserver(this);
     // Close the session up-front. `gFFI.close()` below only calls `sessionClose`
@@ -233,6 +238,16 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       trySyncClipboard();
+      if (isAndroid &&
+          bind.mainGetLocalOption(key: kOptionWifiLowLatency) != 'N') {
+        gFFI.invokeMethod(AndroidChannel.kSetWifiLowLatency, true);
+      }
+    } else if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused) {
+      inputModel.releaseHeldModifiers();
+      if (isAndroid) {
+        gFFI.invokeMethod(AndroidChannel.kSetWifiLowLatency, false);
+      }
     }
   }
 

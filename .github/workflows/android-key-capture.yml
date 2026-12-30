@@ -1,8 +1,7 @@
 # Builds the Android APKs and the Windows x64 installer of this branch.
 #
-# The jobs copy the matching parts of flutter-build.yml, minus the other platforms and the
-# release signing (this fork has no signing secrets: Gradle signs the APK with the debug key and
-# the Windows exe is unsigned). Runs on every push to android-key-capture.
+# Uses the repository's persistent Android release keystore secrets so every build keeps a
+# consistent APK signature for in-place upgrades. Runs on every push to android-key-capture.
 name: Android APK and Windows installer
 on:
   push:
@@ -25,7 +24,7 @@ env:
   TAG_NAME: ${{ inputs.upload-tag || 'key-capture' }}
   VCPKG_BINARY_SOURCES: clear;x-gha,readwrite
   VCPKG_COMMIT_ID: 9e593bb18ea69cc5095e012465dcd675a822ed0d
-  VERSION: 1.5.3
+  VERSION: 1.5.4
   NDK_VERSION: r28c
   FLUTTER_VERSION: 3.24.5
 jobs:
@@ -201,12 +200,26 @@ jobs:
       shell: bash
       env:
         JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+        ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
       run: |
         export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
         # Increase Gradle JVM memory for CI builds
         sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
-        # No release keystore in this fork: sign with the debug key.
-        sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
+        if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+          echo "::error::Missing Android release keystore secrets (ANDROID_KEYSTORE_BASE64/PASSWORD/ALIAS/KEY_PASSWORD)"
+          exit 1
+        fi
+        KEYSTORE_PATH="${GITHUB_WORKSPACE}/flutter/android/release-keystore.jks"
+        printf "%s" "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+        cat <<EOF > ./flutter/android/key.properties
+        storeFile=${KEYSTORE_PATH}
+        storePassword=${ANDROID_KEYSTORE_PASSWORD}
+        keyAlias=${ANDROID_KEY_ALIAS}
+        keyPassword=${ANDROID_KEY_PASSWORD}
+        EOF
         case ${{ matrix.job.target }} in
           aarch64-linux-android)
             mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a

@@ -663,6 +663,10 @@ impl VideoQoS {
         }
     }
 
+    pub fn target_fps_cap(&self) -> u32 {
+        self.highest_fps()
+    }
+
     #[inline]
     fn highest_fps(&self) -> u32 {
         self.users
@@ -755,9 +759,18 @@ impl VideoQoS {
         let current_ratio = self.ratio;
         let current_bitrate = self.bitrate();
 
-        // Calculate ratio for adding 150kbps bandwidth
-        let ratio_add_150kbps = if current_bitrate > 0 {
-            Some((current_bitrate + 150) as f32 * current_ratio / current_bitrate as f32)
+        // Scale the per-interval bitrate growth cap proportionally at higher bitrates so recovery
+        // from transient congestion does not take minutes on 10-40 Mbps links, while keeping the
+        // original 150 kbps floor for low-bitrate connections.
+        let max_step_kbps = if max_delay < 50 {
+            150u32.max((current_bitrate / 7).min(4000))
+        } else if max_delay < 100 {
+            150u32.max((current_bitrate / 10).min(2500))
+        } else {
+            150u32.max((current_bitrate / 20).min(1000))
+        };
+        let ratio_step_cap = if current_bitrate > 0 {
+            Some((current_bitrate + max_step_kbps) as f32 * current_ratio / current_bitrate as f32)
         } else {
             None
         };
@@ -785,12 +798,12 @@ impl VideoQoS {
         }
 
         // Limit quality increase rate for better stability
-        if let Some(ratio_add_150kbps) = ratio_add_150kbps {
-            if v > ratio_add_150kbps
-                && ratio_add_150kbps > current_ratio
+        if let Some(ratio_step_cap) = ratio_step_cap {
+            if v > ratio_step_cap
+                && ratio_step_cap > current_ratio
                 && current_ratio >= BR_SPEED
             {
-                v = ratio_add_150kbps;
+                v = ratio_step_cap;
             }
         }
 
@@ -967,6 +980,33 @@ mod tests {
         );
         qos.user_network_delay(1, 10);
         assert_eq!(qos.fps(), FPS, "ordinary recovery can still reach the cap");
+    }
+
+    #[test]
+    fn high_bitrate_recovers_proportionally_after_congestion() {
+        let mut qos = VideoQoS::default();
+        qos.advance_ms(2000);
+        qos.on_connection_open(1);
+        qos.new_display("high_br".to_owned());
+        qos.set_support_changing_quality("high_br", true);
+        // 2560x1440 base 3000 kbps * ratio 5.0 = 15000 kbps (quality 250)
+        qos.user_image_quality(1, 250 << 8);
+        qos.user_custom_fps(1, 60);
+        // Start from a congested 2 Mbps floor
+        qos.ratio = 2000.0 / 3000.0;
+        qos.store_bitrate(2000);
+        for _ in 0..60 {
+            qos.advance_ms(1000);
+            qos.user_network_delay(1, 10);
+            qos.update_display_data("high_br", 60);
+            let br = (3000.0 * qos.ratio()) as u32;
+            qos.store_bitrate(br);
+        }
+        assert!(
+            qos.bitrate() >= 14_000,
+            "expected proportional recovery near 15 Mbps within 60s, got {} kbps",
+            qos.bitrate()
+        );
     }
 
     mod adaptation;

@@ -58,6 +58,11 @@ class MainActivity : FlutterActivity() {
         fun requestKeyCapture(enable: Boolean) {
             _keyCaptureRequests = max(_keyCaptureRequests + if (enable) 1 else -1, 0)
         }
+        fun notifyReleaseCapturedKeys() {
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                flutterMethodChannel?.invokeMethod("on_release_captured_keys", null)
+            }
+        }
         fun dispatchCapturedKeyEvent(event: KeyEvent): Boolean {
             val activity = _activity ?: return false
             if (_keyCaptureRequests == 0 ||
@@ -101,6 +106,7 @@ class MainActivity : FlutterActivity() {
 
     private var pendingPicker: PendingPicker? = null
     private val documentPicker by lazy { DocumentPicker(this) }
+    private val wifiPerformanceManager by lazy { WifiPerformanceManager(applicationContext) }
 
     private var isAudioStart = false
     private val audioRecordHandle = AudioRecordHandle(this, { false }, { isAudioStart })
@@ -135,6 +141,13 @@ class MainActivity : FlutterActivity() {
                 "on_state_changed",
                 mapOf("name" to "input", "value" to inputPer.toString())
             )
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus && _keyCaptureRequests > 0) {
+            notifyReleaseCapturedKeys()
         }
     }
 
@@ -282,6 +295,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         documentPicker.close()
+        wifiPerformanceManager.release()
         Log.e(logTag, "onDestroy")
         // The process can outlive the UI whenever something keeps it alive:
         // MainService, or the accessibility InputService on its own. Only the
@@ -421,6 +435,12 @@ class MainActivity : FlutterActivity() {
                 "enable_key_capture" -> {
                     requestKeyCapture(call.arguments == true)
                     result.success(true)
+                }
+                "get_input_diagnostics" -> {
+                    result.success(InputService.getDiagnostics(applicationContext))
+                }
+                "set_wifi_low_latency" -> {
+                    result.success(wifiPerformanceManager.setLowLatency(call.arguments == true))
                 }
                 "try_sync_clipboard" -> {
                     rdClipboardManager?.syncClipboard(true)
@@ -950,10 +970,7 @@ class MainActivity : FlutterActivity() {
         w = (w + align - 1) / align * align
         h = (h + align - 1) / align * align
         codecs.forEach { codec ->
-            val codecObject = JSONObject()
-            codecObject.put("name", codec.name)
-            codecObject.put("is_encoder", codec.isEncoder)
-            var hw: Boolean? = null;
+            var hw: Boolean? = null
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 hw = codec.isHardwareAccelerated
             } else {
@@ -968,42 +985,45 @@ class MainActivity : FlutterActivity() {
             if (hw != true) {
                 return@forEach
             }
-            codecObject.put("hw", hw)
-            var mime_type = ""
-            codec.supportedTypes.forEach { type ->
-                if (listOf("video/avc", "video/hevc").contains(type)) { // "video/x-vnd.on2.vp8", "video/x-vnd.on2.vp9", "video/av01"
-                    mime_type = type;
+            codec.supportedTypes.forEach { mime_type ->
+                if (!listOf("video/avc", "video/hevc").contains(mime_type)) {
+                    return@forEach
                 }
-            }
-            if (mime_type.isNotEmpty()) {
-                codecObject.put("mime_type", mime_type)
-                val caps = codec.getCapabilitiesForType(mime_type)
+                val caps = try {
+                    codec.getCapabilitiesForType(mime_type)
+                } catch (_: Throwable) {
+                    return@forEach
+                }
+                val videoCaps = caps.videoCapabilities ?: return@forEach
                 if (codec.isEncoder) {
                     // Encoder's max_height and max_width are interchangeable
-                    if (!caps.videoCapabilities.isSizeSupported(w,h) && !caps.videoCapabilities.isSizeSupported(h,w)) {
+                    if (!videoCaps.isSizeSupported(w, h) && !videoCaps.isSizeSupported(h, w)) {
                         return@forEach
                     }
                 }
-                codecObject.put("min_width", caps.videoCapabilities.supportedWidths.lower)
-                codecObject.put("max_width", caps.videoCapabilities.supportedWidths.upper)
-                codecObject.put("min_height", caps.videoCapabilities.supportedHeights.lower)
-                codecObject.put("max_height", caps.videoCapabilities.supportedHeights.upper)
-                val surface = caps.colorFormats.contains(COLOR_FormatSurface);
-                codecObject.put("surface", surface)
+                val surface = caps.colorFormats.contains(COLOR_FormatSurface)
                 val nv12 = caps.colorFormats.contains(COLOR_FormatYUV420SemiPlanar)
-                codecObject.put("nv12", nv12)
                 if (!(nv12 || surface)) {
                     return@forEach
                 }
-                codecObject.put("min_bitrate", caps.videoCapabilities.bitrateRange.lower / 1000)
-                codecObject.put("max_bitrate", caps.videoCapabilities.bitrateRange.upper / 1000)
-                if (!codec.isEncoder) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        codecObject.put("low_latency", caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency))
-                    }
-                }
-                if (!codec.isEncoder) {
-                    return@forEach
+                val codecObject = JSONObject()
+                codecObject.put("name", codec.name)
+                codecObject.put("is_encoder", codec.isEncoder)
+                codecObject.put("hw", hw)
+                codecObject.put("mime_type", mime_type)
+                codecObject.put("min_width", videoCaps.supportedWidths.lower)
+                codecObject.put("max_width", videoCaps.supportedWidths.upper)
+                codecObject.put("min_height", videoCaps.supportedHeights.lower)
+                codecObject.put("max_height", videoCaps.supportedHeights.upper)
+                codecObject.put("surface", surface)
+                codecObject.put("nv12", nv12)
+                codecObject.put("min_bitrate", videoCaps.bitrateRange.lower / 1000)
+                codecObject.put("max_bitrate", videoCaps.bitrateRange.upper / 1000)
+                if (!codec.isEncoder && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    codecObject.put(
+                        "low_latency",
+                        caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+                    )
                 }
                 codecArray.put(codecObject)
             }
@@ -1058,6 +1078,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onStop() {
         super.onStop()
+        wifiPerformanceManager.release()
         val disableFloatingWindow = FFI.getLocalOption("disable-floating-window") == "Y"
         if (!disableFloatingWindow && MainService.isReady) {
             startService(Intent(this, FloatingWindowService::class.java))

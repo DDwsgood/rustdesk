@@ -105,6 +105,9 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
   var _disableUdp = false;
   var _enableIpv6Punch = false;
   var _enableWebrtc = false;
+  var _preferLan = true;
+  var _wifiLowLatency = true;
+  var _directConnectTimeout = "";
   var _isUsingPublicServer = false;
   var _allowAskForNoteAtEndOfConnection = false;
   var _preventSleepWhileConnected = true;
@@ -149,6 +152,11 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
     _enableUdpPunch = mainGetLocalBoolOptionSync(kOptionEnableUdpPunch);
     _enableIpv6Punch = mainGetLocalBoolOptionSync(kOptionEnableIpv6Punch);
     _enableWebrtc = mainGetLocalBoolOptionSync(kOptionEnableWebrtc);
+    _preferLan = bind.mainGetLocalOption(key: kOptionPreferLan) != 'N';
+    _wifiLowLatency =
+        bind.mainGetLocalOption(key: kOptionWifiLowLatency) != 'N';
+    _directConnectTimeout =
+        bind.mainGetLocalOption(key: kOptionDirectConnectTimeout);
     _allowAskForNoteAtEndOfConnection =
         mainGetLocalBoolOptionSync(kOptionAllowAskForNoteAtEndOfConnection);
     _preventSleepWhileConnected =
@@ -838,6 +846,56 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                     },
             ),
           if (!incomingOnly)
+            _getPopupDialogRadioEntry(
+              title: 'Connection mode',
+              list: [
+                _RadioEntry('Auto', ''),
+                _RadioEntry('Prefer direct', 'prefer-direct'),
+                _RadioEntry('Direct connections only', 'direct-only'),
+                _RadioEntry('Relay only', 'relay-only'),
+              ],
+              getter: () =>
+                  bind.mainGetLocalOption(key: kOptionConnectionMode),
+              asyncSetter: isOptionFixed(kOptionConnectionMode)
+                  ? null
+                  : (value) async {
+                      await bind.mainSetLocalOption(
+                          key: kOptionConnectionMode, value: value);
+                      setState(() {});
+                    },
+            ),
+          if (!incomingOnly)
+            SettingsTile.switchTile(
+              title: Text(translate('Prefer LAN connections')),
+              initialValue: _preferLan,
+              onToggle: isOptionFixed(kOptionPreferLan)
+                  ? null
+                  : (v) async {
+                      await bind.mainSetLocalOption(
+                          key: kOptionPreferLan, value: v ? 'Y' : 'N');
+                      setState(() {
+                        _preferLan = v;
+                      });
+                    },
+            ),
+          if (!incomingOnly)
+            SettingsTile(
+              title: Text(translate('Direct connection timeout')),
+              value: Text(_directConnectTimeout.isEmpty
+                  ? translate('Auto')
+                  : '${_directConnectTimeout}s'),
+              onPressed: isOptionFixed(kOptionDirectConnectTimeout)
+                  ? null
+                  : (context) {
+                      directTimeoutDialog(gFFI.dialogManager, () {
+                        setState(() {
+                          _directConnectTimeout = bind.mainGetLocalOption(
+                              key: kOptionDirectConnectTimeout);
+                        });
+                      });
+                    },
+            ),
+          if (!incomingOnly)
             SettingsTile.switchTile(
               title: Text(translate('Enable TCP hole punching')),
               initialValue: _enableTcpPunch,
@@ -980,6 +1038,41 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                         _enableHardwareCodec = newValue;
                       });
                     },
+            ),
+            _getPopupDialogRadioEntry(
+              title: 'Hardware decoding',
+              list: [
+                _RadioEntry('Auto', ''),
+                _RadioEntry('Hardware first', 'hardware'),
+                _RadioEntry('Software', 'software'),
+              ],
+              getter: () => bind.mainGetLocalOption(key: kOptionDecoderMode),
+              asyncSetter: isOptionFixed(kOptionDecoderMode)
+                  ? null
+                  : (value) async {
+                      await bind.mainSetLocalOption(
+                          key: kOptionDecoderMode, value: value);
+                      setState(() {});
+                    },
+            ),
+            SettingsTile.switchTile(
+              title: Text(translate('Wi-Fi low latency mode')),
+              initialValue: _wifiLowLatency,
+              onToggle: isOptionFixed(kOptionWifiLowLatency)
+                  ? null
+                  : (v) async {
+                      await bind.mainSetLocalOption(
+                          key: kOptionWifiLowLatency, value: v ? 'Y' : 'N');
+                      setState(() {
+                        _wifiLowLatency = v;
+                      });
+                    },
+            ),
+            SettingsTile.navigation(
+              title: Text(translate('Accessibility diagnostics')),
+              trailing: const Icon(Icons.arrow_forward_ios),
+              onPressed: (context) =>
+                  accessibilityDiagnosticsDialog(gFFI.dialogManager),
             ),
           ]),
         if (isAndroid)
