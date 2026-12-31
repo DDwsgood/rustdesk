@@ -696,8 +696,21 @@ impl Drop for CheckTestNatType {
     fn drop(&mut self) {
         let is_direct = Config::get_socks().is_none() && !config::use_ws();
         if self.is_direct != is_direct {
+            if is_direct {
+                Config::set_nat_type(NatType::UNKNOWN_NAT as _);
+            }
             test_nat_type();
         }
+    }
+}
+
+fn should_stop_nat_retry(nat_type: i32, symmetric_retries: u8) -> bool {
+    if nat_type == NatType::UNKNOWN_NAT as i32 {
+        false
+    } else if nat_type == NatType::SYMMETRIC as i32 {
+        symmetric_retries >= 3
+    } else {
+        true
     }
 }
 
@@ -721,6 +734,7 @@ pub fn test_nat_type() {
         }
 
         let mut i = 0;
+        let mut symmetric_retries = 0u8;
         loop {
             match test_nat_type_() {
                 Ok(true) => break,
@@ -729,8 +743,12 @@ pub fn test_nat_type() {
                 }
                 _ => {}
             }
-            if Config::get_nat_type() != 0 {
+            let current_nat = Config::get_nat_type();
+            if should_stop_nat_retry(current_nat, symmetric_retries) {
                 break;
+            }
+            if current_nat == NatType::SYMMETRIC as i32 {
+                symmetric_retries = symmetric_retries.saturating_add(1);
             }
             i = i * 2 + 1;
             if i > 300 {
@@ -771,7 +789,7 @@ async fn test_nat_type_() -> ResultType<bool> {
             );
         }
         socket.send(&msg_out).await?;
-        if let Some(msg_in) = get_next_nonkeyexchange_msg(&mut socket, None).await {
+        if let Some(msg_in) = get_next_nonkeyexchange_msg(&mut socket, Some(CONNECT_TIMEOUT)).await {
             if let Some(rendezvous_message::Union::TestNatResponse(tnr)) = msg_in.union {
                 log::debug!("Got nat response from {}: port={}", server, tnr.port);
                 if i == 0 {
@@ -3654,5 +3672,15 @@ mod tests {
         // `decode_id_pk` is the same blob minus the fingerprint, so the field is invisible to
         // non-WebRTC handshakes.
         assert_eq!(decode_id_pk(&signed, &pk).unwrap(), (id, their_pk));
+    }
+
+    #[test]
+    fn test_nat_retry_policy() {
+        assert!(!should_stop_nat_retry(NatType::UNKNOWN_NAT as i32, 0));
+        assert!(!should_stop_nat_retry(NatType::UNKNOWN_NAT as i32, 10));
+        assert!(should_stop_nat_retry(NatType::ASYMMETRIC as i32, 0));
+        assert!(!should_stop_nat_retry(NatType::SYMMETRIC as i32, 0));
+        assert!(!should_stop_nat_retry(NatType::SYMMETRIC as i32, 2));
+        assert!(should_stop_nat_retry(NatType::SYMMETRIC as i32, 3));
     }
 }

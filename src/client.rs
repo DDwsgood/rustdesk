@@ -1076,6 +1076,50 @@ impl Client {
                             }
                         }
                         signed_id_pk = rr.pk().into();
+                        let direct_only = interface.is_direct_only();
+                        if interface.is_prefer_lan()
+                            && !interface.is_force_relay()
+                            && !signed_id_pk.is_empty()
+                        {
+                            let lan_timeout = if direct_only {
+                                connection_policy::effective_direct_timeout_ms(
+                                    1000,
+                                    interface.connection_mode(),
+                                    interface.direct_connect_timeout_secs(),
+                                )
+                                .min(3000)
+                            } else {
+                                1500
+                            };
+                            let (tried_lan, lan_res) = Self::try_authenticated_lan_candidates(
+                                &peer,
+                                &signed_id_pk,
+                                &key,
+                                &interface.cached_lan_addrs(),
+                                lan_timeout,
+                            )
+                            .await;
+                            if let Some((lan_conn, pk, lan_addr, path_label)) = lan_res {
+                                drop(webrtc_offerer.take());
+                                log::info!(
+                                    "{:?} used to establish authenticated {} connection to {} (bypassing relay)",
+                                    start.elapsed(),
+                                    path_label,
+                                    lan_addr
+                                );
+                                return Ok((
+                                    (lan_conn, true, pk, None, path_label),
+                                    (rr.feedback, rendezvous_server),
+                                    false,
+                                ));
+                            }
+                            if tried_lan {
+                                log::debug!(
+                                    "Authenticated LAN candidates did not connect within {:?} during relay response",
+                                    start.elapsed()
+                                );
+                            }
+                        }
                         let mut webrtc_bridge_stop = None;
                         let mut webrtc_for_connect = None;
                         if !rr.webrtc_sdp_answer.is_empty() {
@@ -1124,7 +1168,6 @@ impl Client {
                         // An offerer not adopted into the relay race (empty answer) is closed by
                         // the guard's drop here.
                         drop(webrtc_offerer.take());
-                        let direct_only = interface.is_direct_only();
                         let relay_server_rr = rr.relay_server.clone();
                         if !direct_only {
                             let fut = Self::create_relay(
@@ -1489,57 +1532,29 @@ impl Client {
             && !is_local
             && !signed_id_pk.is_empty()
         {
-            let lan_candidates = connection_policy::collect_peer_lan_candidates(
-                &interface.cached_lan_addrs(),
+            let (tried_lan, lan_res) = Self::try_authenticated_lan_candidates(
                 peer_id,
-                crate::rendezvous_mediator::get_secure_lan_port(),
-            );
-            if !lan_candidates.is_empty() {
-                tried_lan_candidates = true;
-                let lan_timeout = connect_timeout.min(1000);
-                let lan_futs: Vec<_> = lan_candidates
-                    .into_iter()
-                    .map(|lan_addr| {
-                        let peer_id = peer_id.to_owned();
-                        let signed_id_pk = signed_id_pk.clone();
-                        let key = key.to_owned();
-                        async move {
-                            let mut lan_conn =
-                                connect_tcp_local(lan_addr, None, lan_timeout).await?;
-                            let pk = Self::secure_connection(
-                                &peer_id,
-                                signed_id_pk,
-                                &key,
-                                &mut lan_conn,
-                            )
-                            .await?;
-                            if !lan_conn.is_secured() {
-                                bail!("LAN peer failed identity verification");
-                            }
-                            ResultType::Ok((lan_conn, pk, lan_addr))
-                        }
-                        .boxed()
-                    })
-                    .collect();
-                if let Ok(((lan_conn, pk, lan_addr), _)) = select_ok(lan_futs).await {
-                    if let Some(stop) = webrtc_bridge_stop {
-                        let _ = stop.send(());
-                    }
-                    drop(webrtc_guard.take());
-                    let path_label = connection_policy::classify_connection_path(
-                        Some(lan_addr),
-                        true,
-                        true,
-                        "TCP",
-                    );
-                    log::info!(
-                        "{:?} used to establish authenticated {} connection to {}",
-                        start.elapsed(),
-                        path_label,
-                        lan_addr
-                    );
-                    return Ok((lan_conn, true, pk, None, path_label));
+                &signed_id_pk,
+                key,
+                &interface.cached_lan_addrs(),
+                connect_timeout.min(1000),
+            )
+            .await;
+            tried_lan_candidates = tried_lan;
+            if let Some((lan_conn, pk, lan_addr, path_label)) = lan_res {
+                if let Some(stop) = webrtc_bridge_stop {
+                    let _ = stop.send(());
                 }
+                drop(webrtc_guard.take());
+                log::info!(
+                    "{:?} used to establish authenticated {} connection to {}",
+                    start.elapsed(),
+                    path_label,
+                    lan_addr
+                );
+                return Ok((lan_conn, true, pk, None, path_label));
+            }
+            if tried_lan_candidates {
                 log::debug!(
                     "Authenticated LAN candidates did not connect within {:?}, continuing direct punch",
                     start.elapsed()
@@ -1751,6 +1766,51 @@ impl Client {
             connection_policy::classify_connection_path(Some(peer), direct, is_local, typ);
         log::debug!("{} punch secure_connection ok ({})", punch_type, path_label);
         Ok((conn, direct, pk, kcp, path_label))
+    }
+
+    async fn try_authenticated_lan_candidates(
+        peer_id: &str,
+        signed_id_pk: &[u8],
+        key: &str,
+        cached_lan_addrs: &str,
+        lan_timeout_ms: u64,
+    ) -> (bool, Option<(Stream, Option<Vec<u8>>, SocketAddr, &'static str)>) {
+        if signed_id_pk.is_empty() {
+            return (false, None);
+        }
+        let lan_candidates = connection_policy::collect_peer_lan_candidates(
+            cached_lan_addrs,
+            peer_id,
+            crate::rendezvous_mediator::get_secure_lan_port(),
+        );
+        if lan_candidates.is_empty() {
+            return (false, None);
+        }
+        let lan_futs: Vec<_> = lan_candidates
+            .into_iter()
+            .map(|lan_addr| {
+                let peer_id = peer_id.to_owned();
+                let signed_id_pk = signed_id_pk.to_vec();
+                let key = key.to_owned();
+                async move {
+                    let mut lan_conn = connect_tcp_local(lan_addr, None, lan_timeout_ms).await?;
+                    let pk =
+                        Self::secure_connection(&peer_id, signed_id_pk, &key, &mut lan_conn)
+                            .await?;
+                    if !lan_conn.is_secured() {
+                        bail!("LAN peer failed identity verification");
+                    }
+                    ResultType::Ok((lan_conn, pk, lan_addr))
+                }
+                .boxed()
+            })
+            .collect();
+        if let Ok(((lan_conn, pk, lan_addr), _)) = select_ok(lan_futs).await {
+            let path_label =
+                connection_policy::classify_connection_path(Some(lan_addr), true, true, "TCP");
+            return (true, Some((lan_conn, pk, lan_addr, path_label)));
+        }
+        (true, None)
     }
 
     /// Establish secure connection with the server.

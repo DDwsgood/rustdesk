@@ -405,4 +405,17 @@ mod tests {
         assert!(prefer_lan_enabled("Y", "N"));
         assert!(!prefer_lan_enabled("N", "Y"));
     }
+
+    #[test]
+    fn lan_candidates_parse_json_and_filter_non_lan_tun_ips() {
+        let raw = r#"["100.65.228.168:21120","172.31.249.48:21120","198.18.0.1:21120","8.8.8.8:21120"]"#;
+        let out = collect_peer_lan_candidates(raw, "", 21120);
+        assert_eq!(
+            out,
+            vec![
+                "100.65.228.168:21120".parse::<SocketAddr>().unwrap(),
+                "172.31.249.48:21120".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+    }
 }
